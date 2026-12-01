@@ -17,14 +17,15 @@ var emulator = builder.AddServiceBusEmulator(
         port: 5672,
         dashboardPort: 15672);
 
-builder.AddProject<Projects.OrderFlowDemo_OrderApi>("orderapi")
+// Relative project paths resolve against the AppHost directory.
+builder.AddDotnetProject("orderapi", "../OrderFlowDemo.OrderApi")
     .WithReference(emulator)
     .WaitFor(emulator)
     // Force Production so UseViteDevelopmentServer() is skipped and the pre-built
     // wwwroot/ is served as static files — no separate `npm run dev` needed.
     .WithEnvironment("ASPNETCORE_ENVIRONMENT", "Production");
 
-builder.AddProject<Projects.OrderFlowDemo_FulfillmentWorker>("fulfillment")
+builder.AddDotnetProject("fulfillment", "../OrderFlowDemo.FulfillmentWorker")
     .WithReference(emulator)
     .WaitFor(emulator);
 
