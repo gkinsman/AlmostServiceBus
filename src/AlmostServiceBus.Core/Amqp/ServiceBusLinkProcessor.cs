@@ -15,6 +15,20 @@ namespace AlmostServiceBus.Core.Amqp;
 public class ServiceBusLinkProcessor : ILinkProcessor
 {
     private static readonly ILogger Log = AmqpLog.CreateLogger<ServiceBusLinkProcessor>();
+
+    /// <summary>
+    /// The max-message-size advertised on links the client sends on, and enforced on their
+    /// transfers (256 KB, matching Azure Service Bus Standard tier).
+    /// </summary>
+    internal const int MaxMessageSizeBytes = 256 * 1024;
+
+    /// <summary>
+    /// The max-message-size advertised on links the broker sends on. Azure advertises 1 MB
+    /// there: a message sent at the 256 KB limit grows on delivery (sequence number, lock
+    /// token, enqueued time), and the .NET SDK refuses deliveries larger than the
+    /// advertised size, so advertising 256 KB made near-limit messages undeliverable.
+    /// </summary>
+    internal const int DeliveryMaxMessageSizeBytes = 1024 * 1024;
     private readonly NamespaceRegistry _registry;
     private readonly ScheduledMessageProcessor? _scheduledProcessor;
     private readonly Broker.Transactions.TransactionManager? _transactions;
@@ -80,9 +94,9 @@ public class ServiceBusLinkProcessor : ILinkProcessor
 
         var context = ResolveNamespace(attachContext);
 
-        // Set max message size on the attach frame (256 KB, matching Azure Service Bus standard tier).
-        // Without this, the SDK sees -1 and rejects all messages as too large.
-        attachContext.Attach.MaxMessageSize = 256 * 1024;
+        // Set max message size on the attach frame. Without this, the SDK sees -1 and rejects
+        // all messages as too large. SenderLinkEndpoint enforces it on incoming transfers.
+        attachContext.Attach.MaxMessageSize = (ulong)(isServerReceiver ? MaxMessageSizeBytes : DeliveryMaxMessageSizeBytes);
 
         if (isServerReceiver)
         {
@@ -228,8 +242,7 @@ public class ServiceBusLinkProcessor : ILinkProcessor
             return;
         }
 
-        // Set max message size
-        attachContext.Attach.MaxMessageSize = 256 * 1024;
+        attachContext.Attach.MaxMessageSize = DeliveryMaxMessageSizeBytes;
 
         var receiverId = attachContext.Link.Name ?? Guid.NewGuid().ToString();
         Log.LogDebug("HandleSessionReceiver: requested={Requested}, queue={Queue}, receiverId={ReceiverId}",
