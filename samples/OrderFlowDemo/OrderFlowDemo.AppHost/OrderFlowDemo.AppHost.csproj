@@ -1,5 +1,4 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <Sdk Name="Aspire.AppHost.Sdk" Version="13.6.5" />
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
@@ -10,12 +9,10 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Aspire.Hosting.AppHost" Version="13.6.5" />
-    <!-- The emulator's Aspire integration, referenced from source -->
-    <ProjectReference Include="..\..\..\src\AlmostServiceBus.Aspire.Hosting\AlmostServiceBus.Aspire.Hosting.csproj"
-                      IsAspireProjectResource="false" />
-    <!-- The demo projects this AppHost orchestrates -->
-    <ProjectReference Include="..\OrderFlowDemo.OrderApi\OrderFlowDemo.OrderApi.csproj" />
-    <ProjectReference Include="..\OrderFlowDemo.FulfillmentWorker\OrderFlowDemo.FulfillmentWorker.csproj" />
+    <PackageReference Include="Aspire.Hosting.AppHost" Version="17.0.0" />
+    <PackageReference Include="Aspire.Hosting.Dotnet" Version="17.0.0" />
+    <!-- The emulator's Aspire integration, referenced from source. NuGet consumers use
+         <PackageReference Include="AlmostServiceBus.Aspire.Hosting" /> instead. -->
+    <ProjectReference Include="..\..\..\src\AlmostServiceBus.Aspire.Hosting\AlmostServiceBus.Aspire.Hosting.csproj" />
   </ItemGroup>
 </Project>
