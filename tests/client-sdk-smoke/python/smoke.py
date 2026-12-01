@@ -31,6 +31,7 @@ from azure.servicebus import (
     ServiceBusReceiveMode,
     ServiceBusSubQueue,
 )
+from azure.servicebus.exceptions import MessageSizeExceededError
 
 CONNECTION_STRING = os.environ.get(
     "ASB_CONNECTION_STRING",
@@ -260,6 +261,23 @@ def main():
             elapsed = time.monotonic() - scheduled_at
             check(body_text(m) == "later", "scheduled message arrives")
             check(elapsed >= 2.5, f"...and not before the scheduled time ({elapsed:.1f}s after scheduling)")
+            receiver.complete_message(m)
+
+        # pyamqp only checks the size of a batch itself, so a single oversized send reaches
+        # the broker, which must refuse it the way Azure does (issue #226). pyamqp also
+        # needs the rejection's error to carry an info field, or the send hangs.
+        step("oversized message is refused; the sender keeps working")
+        with client.get_queue_sender(QUEUE) as sender:
+            try:
+                sender.send_messages(ServiceBusMessage(b"x" * (300 * 1024)))
+                refused = None
+            except MessageSizeExceededError as e:
+                refused = e
+            check(refused is not None, f"300 KB send raises MessageSizeExceededError ({refused})")
+            sender.send_messages(ServiceBusMessage(b"x" * (256 * 1024 - 100), message_id="near-limit"))
+        with client.get_queue_receiver(QUEUE) as receiver:
+            m = receive_one(receiver)
+            check(m.message_id == "near-limit", "a message just under 256 KB is still accepted and delivered")
             receiver.complete_message(m)
 
     step("management (plain HTTP Atom API): delete entities")

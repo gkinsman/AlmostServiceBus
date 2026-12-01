@@ -118,8 +118,23 @@ public class EmulatorContainer : IContainer
 
     public Message CreateMessage(ByteBuffer buffer)
     {
-        return Message.Decode(buffer);
+        // AMQPNetLite hands us the whole reassembled transfer payload, and this is the only
+        // place its size is visible: decoding consumes the buffer. Remember it so
+        // SenderLinkEndpoint can enforce the advertised max-message-size.
+        var encodedSize = buffer.Length;
+        var message = Message.Decode(buffer);
+        EncodedSizes.AddOrUpdate(message, encodedSize);
+        return message;
     }
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Message, object> EncodedSizes = new();
+
+    /// <summary>
+    /// The size in bytes of the transfer a received message was decoded from, or null if
+    /// the message did not arrive through <see cref="CreateMessage"/>.
+    /// </summary>
+    internal static int? GetEncodedSize(Message message) =>
+        EncodedSizes.TryGetValue(message, out var size) ? (int)size : null;
 
     private readonly ConcurrentDictionary<string, byte> _trackedConnections = new();
 

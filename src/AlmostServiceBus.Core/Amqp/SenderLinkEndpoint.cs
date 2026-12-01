@@ -37,6 +37,16 @@ public class SenderLinkEndpoint : LinkEndpoint
 
     public override void OnMessage(MessageContext messageContext)
     {
+        if (EmulatorContainer.GetEncodedSize(messageContext.Message) is > ServiceBusLinkProcessor.MaxMessageSizeBytes and var size)
+        {
+            // Azure settles an oversized transfer as rejected and keeps the link attached.
+            Log.LogDebug("RECV rejected on '{Address}': {Size} bytes exceeds the max message size", _address, size);
+            Reject(messageContext, "amqp:link:message-size-exceeded",
+                $"The received message (size:{size} bytes) exceeds the limit " +
+                $"({ServiceBusLinkProcessor.MaxMessageSizeBytes} bytes) currently allowed on the link.");
+            return;
+        }
+
         try
         {
             var rawMsg = messageContext.Message;
@@ -85,19 +95,13 @@ public class SenderLinkEndpoint : LinkEndpoint
         catch (SessionRequiredException ex)
         {
             Log.LogDebug("RECV rejected on '{Address}': {Reason}", _address, ex.Message);
-            messageContext.Complete(new global::Amqp.Framing.Error(new Symbol("amqp:not-allowed"))
-            {
-                Description = ex.Message
-            });
+            Reject(messageContext, "amqp:not-allowed", ex.Message);
         }
         catch (Exception ex)
         {
             Log.LogWarning(ex, "RECV ERROR on '{Address}'", _address);
 
-            messageContext.Complete(new global::Amqp.Framing.Error(new Symbol("amqp:internal-error"))
-            {
-                Description = "Failed to process message"
-            });
+            Reject(messageContext, "amqp:internal-error", "Failed to process message");
         }
     }
 
@@ -116,10 +120,7 @@ public class SenderLinkEndpoint : LinkEndpoint
             // Coordinator links are rejected when no manager is configured, so we should
             // never see a transactional transfer here — fail loudly rather than silently route.
             Log.LogWarning("Transactional send on '{Address}' but no transaction manager configured.", _address);
-            messageContext.Complete(new global::Amqp.Framing.Error(new Symbol("amqp:not-implemented"))
-            {
-                Description = "Transactions are not supported."
-            });
+            Reject(messageContext, "amqp:not-implemented", "Transactions are not supported.");
             return;
         }
 
@@ -159,6 +160,19 @@ public class SenderLinkEndpoint : LinkEndpoint
             Outcome = new global::Amqp.Framing.Accepted()
         }, true);
     }
+
+    /// <summary>
+    /// Settles a transfer as rejected with an error. The error always carries an (empty)
+    /// info map, as Azure's does: pyamqp (Python SDK) reads condition, description and info
+    /// by position, so an error without the trailing info field crashes its send callback
+    /// and the send never completes.
+    /// </summary>
+    private static void Reject(MessageContext messageContext, string condition, string description) =>
+        messageContext.Complete(new global::Amqp.Framing.Error(new Symbol(condition))
+        {
+            Description = description,
+            Info = new Fields(),
+        });
 
     public override void OnFlow(FlowContext flowContext)
     {
