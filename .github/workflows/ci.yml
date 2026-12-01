@@ -66,7 +66,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: "10.x"
+          dotnet-version: "11.x"
 
       - name: Restore & Build
         run: dotnet build ${{ matrix.project }}
@@ -122,7 +122,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: "10.x"
+          dotnet-version: "11.x"
 
       - name: Build emulator host
         run: dotnet build src/AlmostServiceBus.Host
@@ -184,7 +184,7 @@ jobs:
         if: matrix.sdk == 'node'
         uses: actions/setup-node@v7
         with:
-          node-version: "24"
+          node-version: "26"
           cache: npm
           cache-dependency-path: tests/client-sdk-smoke/node/package-lock.json
 
@@ -222,7 +222,7 @@ jobs:
         uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: "21.0.13+100000002.0.LTS"
+          java-version: "25.0.5+100000002.0.LTS"
           cache: maven
           cache-dependency-path: tests/client-sdk-smoke/java/pom.xml
 
@@ -299,7 +299,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: "10.x"
+          dotnet-version: "11.x"
 
       - name: Build emulator host
         run: dotnet build src/AlmostServiceBus.Host
@@ -401,7 +401,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: "10.x"
+          dotnet-version: "11.x"
 
       - name: Build and test NServiceBus transport
         # The NServiceBus transport submodule sets TreatWarningsAsErrors=true in
@@ -450,7 +450,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: "10.x"
+          dotnet-version: "11.x"
 
       - name: Build emulator host
         run: dotnet build src/AlmostServiceBus.Host
@@ -640,7 +640,7 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: "10.x"
+          dotnet-version: "11.x"
 
       - name: Restore
         run: dotnet restore AlmostServiceBus.sln
