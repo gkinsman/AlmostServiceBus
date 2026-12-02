@@ -22,6 +22,7 @@ builder.Services.AddMassTransit(x =>
         // Without a retry policy MassTransit would fault the message straight to the
         // logistics-dispatch_error queue and the order would sit in Shipping forever.
         cfg.UseMessageRetry(r => r.Intervals(500, 1000, 2000));
+        cfg.UseOrderTelemetry(context);
 
         // Configure session queue for logistics dispatch (FIFO per warehouse)
         cfg.ReceiveEndpoint("logistics-dispatch", e =>
