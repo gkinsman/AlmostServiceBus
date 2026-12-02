@@ -35,6 +35,7 @@ builder.Services.AddMassTransit(x =>
     {
         cfg.Host(builder.Configuration.GetConnectionString("servicebus"));
         cfg.ConnectConsumeObserver(context.GetRequiredService<SagaObserver>());
+        cfg.UseOrderTelemetry(context);
         cfg.ConfigureEndpoints(context);
     });
 });

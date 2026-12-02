@@ -1,5 +1,8 @@
+using System.Diagnostics;
 using MassTransit;
 using OrderFlowDemo.Contracts;
+using OrderFlowDemo.ServiceDefaults;
+using SerilogLogContext = Serilog.Context.LogContext;
 
 namespace OrderFlowDemo.OrderApi.Scenarios;
 
@@ -57,25 +60,42 @@ public class ScenarioEngine(IBus bus, ILogger<ScenarioEngine> logger) : Backgrou
 
             var delayMs = (int)(1000.0 / rate);
 
-            var orderId = Guid.NewGuid();
-            var (products, amount) = OrderDataGenerator.RandomProducts();
-            var warehouseId = scenario.ForcedWarehouseId ?? OrderDataGenerator.RandomWarehouse();
-
-            await bus.Publish(new OrderSubmitted
-            {
-                OrderId = orderId,
-                CustomerName = OrderDataGenerator.RandomCustomer(),
-                Products = products,
-                Amount = amount,
-                WarehouseId = warehouseId,
-                PaymentFailureProbability = scenario.PaymentFailureProbability,
-                InventoryFailureProbability = scenario.InventoryFailureProbability,
-                ShippingFailureProbability = scenario.ShippingFailureProbability,
-            }, stoppingToken);
-
+            await PlaceOrderAsync(scenario, stoppingToken);
             Interlocked.Increment(ref _orderCount);
             await Task.Delay(delayMs, stoppingToken);
         }
+    }
+
+    /// <summary>
+    /// Publishes one order. Its PlaceOrder span is the root of the order's journey: MassTransit
+    /// carries the trace through every publish, send and consume that follows, across both
+    /// services.
+    /// </summary>
+    private async Task PlaceOrderAsync(ScenarioDefinition scenario, CancellationToken cancellationToken)
+    {
+        var orderId = Guid.NewGuid();
+        var (products, amount) = OrderDataGenerator.RandomProducts();
+        var warehouseId = scenario.ForcedWarehouseId ?? OrderDataGenerator.RandomWarehouse();
+
+        using var activity = Extensions.OrderFlowActivitySource.StartActivity("PlaceOrder");
+        activity?.SetTag("order.id", orderId);
+        activity?.SetTag("order.amount", amount);
+        activity?.SetTag("order.warehouse", warehouseId);
+        activity?.SetTag("scenario.name", scenario.Name);
+        using var orderLogScope = SerilogLogContext.PushProperty("OrderId", orderId);
+
+        logger.LogInformation("Placing Order {OrderId} for {Amount:C} from {Warehouse}", orderId, amount, warehouseId);
+        await bus.Publish(new OrderSubmitted
+        {
+            OrderId = orderId,
+            CustomerName = OrderDataGenerator.RandomCustomer(),
+            Products = products,
+            Amount = amount,
+            WarehouseId = warehouseId,
+            PaymentFailureProbability = scenario.PaymentFailureProbability,
+            InventoryFailureProbability = scenario.InventoryFailureProbability,
+            ShippingFailureProbability = scenario.ShippingFailureProbability,
+        }, cancellationToken);
     }
 
     private double CalculateCurrentRate(ScenarioDefinition scenario)
