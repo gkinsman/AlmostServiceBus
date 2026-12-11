@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project follows
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- **A completed message no longer peeks as active.** A receiver could take and
+  complete a message before the send that enqueued it had listed it for peeks;
+  the late listing then put it back, so peek showed the settled message as
+  active forever, and a test waiting for an empty queue never saw one. Sends
+  now list a message before handing it to receivers, on plain and session
+  queues alike, which also stops the active count dipping below zero meanwhile.
+
 ## [0.8.2] - 2026-11-18
 
 ### Fixed
