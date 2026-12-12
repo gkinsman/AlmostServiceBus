@@ -241,11 +241,13 @@ public sealed class QueueEntity : IDisposable
             if (message.SequenceNumber == 0)
                 message.SequenceNumber = Interlocked.Increment(ref _sequenceNumber);
 
-            message.MarkAvailable(this);
-            Sessions!.Enqueue(message);
-            // Also track in _allMessages for dashboard peek
+            // Add the message to _allMessages before handing it to receivers. A receiver can complete
+            // it right away, and completing removes it from _allMessages; if it were added after,
+            // it would stay there and peek as an active message forever.
             _allMessages[message.LockToken!] = message;
             Interlocked.Increment(ref _messageCount);
+            message.MarkAvailable(this);
+            Sessions!.Enqueue(message);
             Interlocked.Increment(ref _totalMessageCount);
             PublishEnqueued(message);
             return;
@@ -263,10 +265,11 @@ public sealed class QueueEntity : IDisposable
         // to 0, so messages arriving via topic subscription forwarding need a fresh one.
         if (message.SequenceNumber == 0)
             message.SequenceNumber = Interlocked.Increment(ref _sequenceNumber);
-        message.MarkAvailable(this);
-        _channel.Writer.TryWrite(message);
+        // Add to _allMessages before writing to the channel, for the same reason as with sessions above.
         _allMessages[message.LockToken!] = message;
         Interlocked.Increment(ref _messageCount);
+        message.MarkAvailable(this);
+        _channel.Writer.TryWrite(message);
         Interlocked.Increment(ref _totalMessageCount);
         PublishEnqueued(message);
     }
