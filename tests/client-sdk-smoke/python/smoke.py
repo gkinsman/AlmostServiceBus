@@ -12,6 +12,7 @@ emulator (like Microsoft's) is plaintext-only. The .NET SDK is the only one whos
 honours UseDevelopmentEmulator=true.
 
     ASB_CONNECTION_STRING=... ASB_ADMIN_ENDPOINT=http://localhost:5300 python smoke.py
+    ASB_TRANSPORT=websockets python smoke.py   # same scenario over AMQP-over-WebSockets (needs websocket-client)
 
 Exits non-zero on the first failed check.
 """
@@ -30,6 +31,7 @@ from azure.servicebus import (
     ServiceBusMessage,
     ServiceBusReceiveMode,
     ServiceBusSubQueue,
+    TransportType,
 )
 from azure.servicebus.exceptions import MessageSizeExceededError
 
@@ -38,6 +40,19 @@ CONNECTION_STRING = os.environ.get(
     "Endpoint=sb://localhost:5672;SharedAccessKeyName=RootManageSharedAccessKey;"
     "SharedAccessKey=emulator;UseDevelopmentEmulator=true",
 )
+# ASB_TRANSPORT=websockets runs the same scenario over AMQP-over-WebSockets (ws://host:port/$servicebus/websocket/).
+WEBSOCKETS = os.environ.get("ASB_TRANSPORT", "tcp").lower() == "websockets"
+CLIENT_OPTIONS = {}
+if WEBSOCKETS:
+    # pyamqp drops the Endpoint's port for WebSockets (it would dial ws://localhost:80); a custom
+    # endpoint address carrying the port is the SDK's own way to aim it at the emulator.
+    _endpoint = next(
+        part.split("=", 1)[1] for part in CONNECTION_STRING.split(";") if part.lower().startswith("endpoint=")
+    )
+    CLIENT_OPTIONS = {
+        "transport_type": TransportType.AmqpOverWebsocket,
+        "custom_endpoint_address": _endpoint,
+    }
 ADMIN_ENDPOINT = os.environ.get("ASB_ADMIN_ENDPOINT", "http://localhost:5300").rstrip("/")
 RUN = uuid.uuid4().hex[:8]
 QUEUE = f"smoke-py-{RUN}"
@@ -138,7 +153,7 @@ def main():
     status, xml = mgmt("GET", "$Resources/queues")
     check(status == 200 and QUEUE in xml, "list queues includes the queue")
 
-    with ServiceBusClient.from_connection_string(CONNECTION_STRING) as client:
+    with ServiceBusClient.from_connection_string(CONNECTION_STRING, **CLIENT_OPTIONS) as client:
         step("send with application properties, receive (PeekLock), complete")
         with client.get_queue_sender(QUEUE) as sender:
             sender.send_messages(

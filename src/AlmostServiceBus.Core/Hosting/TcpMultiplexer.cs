@@ -8,9 +8,11 @@ namespace AlmostServiceBus.Core.Hosting;
 /// Listens on a single public port and routes connections to either the AMQP backend
 /// or the HTTP backend based on the first byte of the client's request.
 ///
-/// Handles two connection types:
+/// Handles three connection types:
 ///   1. Plain AMQP (first byte 0x41 'A', start of "AMQP\0\1\0\0") → proxy to AMQP backend
-///   2. Plain HTTP (first byte matches a known HTTP verb)         → proxy to HTTP backend
+///   2. AMQP over WebSockets (<c>GET /$servicebus/websocket/</c> upgrade) → the multiplexer
+///      completes the handshake and proxies the WebSocket payload to the AMQP backend
+///   3. Any other HTTP request (first byte matches a known HTTP verb) → proxy to HTTP backend
 ///
 /// The emulator operates in MS-emulator-compat mode only — clients connect with
 /// <c>UseDevelopmentEmulator=true</c> in their connection string, which tells
@@ -47,11 +49,38 @@ public class TcpMultiplexer
         _httpPort = httpPort;
     }
 
-    public async Task StartAsync(CancellationToken ct)
+    public Task StartAsync(CancellationToken ct)
     {
-        var listener = new TcpListener(_listenAddress, _listenPort);
-        listener.Start(512);
+        // Bind synchronously so the port is listening by the time this returns.
+        var primary = new TcpListener(_listenAddress, _listenPort);
+        primary.Start(512);
+        var loops = new List<Task> { AcceptLoopAsync(primary, ct) };
 
+        // "localhost" resolves to ::1 first. With nothing listening there, Windows takes ~2 s to
+        // refuse each attempt before the client falls back to 127.0.0.1 — longer than pyamqp's
+        // 1 s WebSocket connect timeout, and a 2 s tax on every other client's connect. Kestrel's
+        // ListenLocalhost binds both loopbacks; do the same. Best effort: if ::1 can't be bound
+        // (IPv6 disabled, port taken there), carry on with IPv4 only, as before.
+        if (_listenAddress.Equals(IPAddress.Loopback) && _listenPort > 0 && Socket.OSSupportsIPv6)
+        {
+            var v6 = new TcpListener(IPAddress.IPv6Loopback, _listenPort);
+            try
+            {
+                v6.Start(512);
+                loops.Add(AcceptLoopAsync(v6, ct));
+            }
+            catch (SocketException ex)
+            {
+                v6.Stop();
+                Log.LogDebug("TcpMultiplexer: not listening on [::1]:{Port} ({Message})", _listenPort, ex.Message);
+            }
+        }
+
+        return Task.WhenAll(loops);
+    }
+
+    private async Task AcceptLoopAsync(TcpListener listener, CancellationToken ct)
+    {
         using var reg = ct.Register(() => listener.Stop());
 
         try
@@ -95,13 +124,26 @@ public class TcpMultiplexer
                 backend = await ConnectToBackend(_amqpPort, ct);
                 var backendStream = backend.GetStream();
                 await backendStream.WriteAsync(firstByte.AsMemory(0, 1), ct);
-                await ProxyAmqpBidirectional(stream, backendStream, client, backend, ct);
+                await ProxyAmqpBidirectional(
+                    stream, backendStream,
+                    closeClientOutput: () => ShutdownSend(client),
+                    closeBackendOutput: () => ShutdownSend(backend),
+                    client, backend, clientHeaderBytesForwarded: 1, ct);
             }
             else if (IsHttpByte(firstByte[0]))
             {
+                // Read the request line: an AMQP-over-WebSocket upgrade is handled here, anything
+                // else goes to Kestrel byte for byte (including what was read to decide).
+                var buffered = new List<byte> { firstByte[0] };
+                if (await AmqpWebSocketUpgrade.IsUpgradeRequestLineAsync(stream, buffered, ct))
+                {
+                    await HandleWebSocketAsync(stream, buffered, client, ct);
+                    return;
+                }
+
                 backend = await ConnectToBackend(_httpPort, ct);
                 var backendStream = backend.GetStream();
-                await backendStream.WriteAsync(firstByte.AsMemory(0, 1), ct);
+                await backendStream.WriteAsync(buffered.ToArray(), ct);
                 await ProxyBidirectional(stream, backendStream, client, backend, ct);
             }
             else
@@ -125,6 +167,30 @@ public class TcpMultiplexer
             client.Dispose();
             backend?.Dispose();
         }
+    }
+
+    /// <summary>
+    /// Accepts an AMQP-over-WebSocket upgrade and proxies its payload to the AMQP backend through
+    /// the same header-gated path as a plain AMQP connection.
+    /// </summary>
+    private async Task HandleWebSocketAsync(NetworkStream stream, List<byte> buffered, TcpClient client, CancellationToken ct)
+    {
+        using var webSocketStream = await AmqpWebSocketUpgrade.AcceptAsync(stream, buffered, ct);
+        if (webSocketStream is null)
+            return;
+
+        using var backend = await ConnectToBackend(_amqpPort, ct);
+        await ProxyAmqpBidirectional(
+            webSocketStream, backend.GetStream(),
+            closeClientOutput: webSocketStream.CloseOutputAsync,
+            closeBackendOutput: () => ShutdownSend(backend),
+            client, backend, clientHeaderBytesForwarded: 0, ct);
+    }
+
+    private static Task ShutdownSend(TcpClient tcp)
+    {
+        try { tcp.Client.Shutdown(SocketShutdown.Send); } catch { }
+        return Task.CompletedTask;
     }
 
     private static async Task<TcpClient> ConnectToBackend(int port, CancellationToken ct)
@@ -171,16 +237,17 @@ public class TcpMultiplexer
     /// Azure/amqpnetlite#651; doing it here means every distribution of the emulator gets it.
     /// </remarks>
     private static async Task ProxyAmqpBidirectional(
-        Stream clientStream, NetworkStream backendStream,
-        TcpClient client, TcpClient backend, CancellationToken ct)
+        Stream clientStream, Stream backendStream,
+        Func<Task> closeClientOutput, Func<Task> closeBackendOutput,
+        TcpClient client, TcpClient backend, int clientHeaderBytesForwarded, CancellationToken ct)
     {
         var clientHeaderForwarded = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        // The first byte of the client's first header was already consumed and forwarded by the
-        // caller, so the client-side matcher starts one byte in.
+        // For plain AMQP the caller has already consumed and forwarded the first byte of the
+        // client's first header, so the client-side matcher starts that far in.
         var clientToBackend = PumpAsync(
-            clientStream, backendStream, backend,
-            new HeaderMatcher(AmqpProtocolHeader, initiallyMatched: 1),
+            clientStream, backendStream, closeBackendOutput,
+            new HeaderMatcher(AmqpProtocolHeader, initiallyMatched: clientHeaderBytesForwarded),
             onHeaderComplete: () => clientHeaderForwarded.TrySetResult(),
             releaseAfterHeader: null,
             ct);
@@ -188,7 +255,7 @@ public class TcpMultiplexer
         _ = clientToBackend.ContinueWith(_ => clientHeaderForwarded.TrySetResult(), TaskScheduler.Default);
 
         var backendToClient = PumpAsync(
-            backendStream, clientStream, client,
+            backendStream, clientStream, closeClientOutput,
             new HeaderMatcher(AmqpProtocolHeader, initiallyMatched: 0),
             onHeaderComplete: null,
             releaseAfterHeader: clientHeaderForwarded.Task,
@@ -205,7 +272,7 @@ public class TcpMultiplexer
     /// Once the header has been dealt with, the remainder is a plain copy.
     /// </summary>
     private static async Task PumpAsync(
-        Stream source, Stream destination, TcpClient destinationClient,
+        Stream source, Stream destination, Func<Task> closeDestinationOutput,
         HeaderMatcher matcher, Action? onHeaderComplete, Task? releaseAfterHeader, CancellationToken ct)
     {
         try
@@ -282,7 +349,7 @@ public class TcpMultiplexer
         }
         catch { }
 
-        try { destinationClient.Client.Shutdown(SocketShutdown.Send); } catch { }
+        await closeDestinationOutput();
     }
 
     /// <summary>

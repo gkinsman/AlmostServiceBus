@@ -8,9 +8,11 @@
 // UseDevelopmentEmulator=true (via @azure/core-amqp) for loopback endpoints.
 //
 //   ASB_CONNECTION_STRING=... ASB_ADMIN_ENDPOINT=http://localhost:5300 node smoke.mjs
+//   ASB_TRANSPORT=websockets node smoke.mjs   # same scenario over AMQP-over-WebSockets
 
 import { ServiceBusClient } from "@azure/service-bus";
 import { randomUUID } from "node:crypto";
+import { clientOptions } from "./transport.mjs";
 
 const CONNECTION_STRING =
   process.env.ASB_CONNECTION_STRING ??
@@ -85,7 +87,7 @@ async function main() {
   r = await mgmt("GET", "$Resources/queues");
   check(r.status === 200 && r.text.includes(QUEUE), "list queues includes the queue");
 
-  const client = new ServiceBusClient(CONNECTION_STRING);
+  const client = new ServiceBusClient(CONNECTION_STRING, clientOptions);
   try {
     step("send with application properties, receive (PeekLock), complete");
     const sender = client.createSender(QUEUE);

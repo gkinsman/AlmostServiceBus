@@ -13,7 +13,8 @@ Port 5672 (public AMQP/HTTP), Port 5300 (admin HTTP, MS-emulator compat)
     |
 TcpMultiplexer (first-byte sniffing — plaintext only)
     ├── 0x41 (AMQP)    → plain AMQP backend
-    └── HTTP verb byte → plain HTTP backend
+    ├── GET /$servicebus/websocket/ upgrade → WebSocket payload → plain AMQP backend
+    └── other HTTP     → plain HTTP backend
     |
 ┌───────────────────┐    ┌──────────────────┐
 │ AMQPNetLite        │    │ Kestrel HTTP      │
@@ -32,7 +33,8 @@ privileged port binding.
 
 ### Key Components
 
-- **TcpMultiplexer** (`src/.../Hosting/TcpMultiplexer.cs`) — single port serves plain AMQP and plain HTTP, routed by first-byte sniffing
+- **TcpMultiplexer** (`src/.../Hosting/TcpMultiplexer.cs`) — single port serves plain AMQP, AMQP over WebSockets and plain HTTP, routed by first-byte sniffing (plus the request line for HTTP). Bound to loopback, it listens on both `127.0.0.1` and `::1`
+- **AmqpWebSocketUpgrade** (`src/.../Hosting/AmqpWebSocketUpgrade.cs`) — answers the `/$servicebus/websocket/` upgrade (RFC 6455, sub-protocol `AMQPWSB10`) and exposes the WebSocket as a byte stream (`WebSocketByteStream`) for the multiplexer's AMQP proxy
 - **EmulatorContainer** (`src/.../Amqp/EmulatorContainer.cs`) — custom `IContainer` replacing AMQPNetLite's `ContainerHost` (fixes transaction coordinator crash)
 - **ReceiverLinkEndpoint** (`src/.../Amqp/ReceiverLinkEndpoint.cs`) — message pump with channel-based delivery (`WaitToReadAsync`), AMQP drain support, credit checking via reflection
 - **SessionReceiverLinkEndpoint** (`src/.../Amqp/SessionReceiverLinkEndpoint.cs`) — session-aware variant
@@ -47,14 +49,14 @@ privileged port binding.
 
 Namespace is extracted from `SharedAccessKeyName` in the connection string (NOT the hostname). `RootManageSharedAccessKey` maps to `"default"` namespace. Any other key name becomes the namespace. This allows GUIDs as namespace identifiers for test isolation.
 
-## Test Results (1451 in-repo + frameworks, 2026-11-04)
+## Test Results (1529 in-repo + frameworks, 2026-12-12)
 
 | Suite | Passed | Total |
 |-------|--------|-------|
-| Emulator internal (incl. the 478-case SQL table) | 1181 | 1181 |
-| SDK integration | 84 | 84 |
+| Emulator internal (incl. the 478-case SQL table) | 1229 | 1229 |
+| SDK integration (incl. AMQP over WebSockets) | 105 | 105 |
 | SDK live | 84 | 84 |
-| Conformance (emulator; Azure-gated cases run when a connection string is configured) | 62 | 62 |
+| Conformance (emulator; Azure-gated cases run when a connection string is configured) | 71 | 71 |
 | MassTransit integration (in-repo) | 29 | 29 |
 | Aspire | 11 | 11 |
 | MassTransit own ASB tests (CI filter) | 101 | 101 |
@@ -135,3 +137,5 @@ See [RELEASING.md](RELEASING.md). In short: versions come from `v*` git tags via
 11. **The proxy gates the server's AMQP header on the client's** — `TcpMultiplexer.ProxyAmqpBidirectional` withholds the backend's `AMQP\0\1\0\0` header (and everything after it) until the client's header has been forwarded. AMQPNetLite pipelines header + `open` right after `sasl-outcome`; rhea (Node) stops parsing at the outcome frame and parks the remainder of the chunk until the next data event, so coalesced bytes deadlock the handshake (`tests/client-sdk-smoke/node/concurrent-connections.mjs` reproduces it). Prefer fixes in our proxy/container layer over vendoring a patched AMQPNetLite: everything the emulator ships — NuGet, dotnet tool, TestHost, Docker — goes through the multiplexer.
 12. **A client-sent `released` is not an abandon** — `QueueEntity.Release` re-enqueues at once and un-counts the delivery; only `Abandon` (the SDK's `modified`) waits the 1s redelivery delay and moves towards `MaxDeliveryCount`. The .NET SDK releases messages that land on an idle receiver link (one whose `ReceiveMessagesAsync` returned empty but was never disposed — Wolverine's queue purge leaves one per purged queue). Treating those as abandons made a Wolverine request/reply bounce for seconds and miss its 5s timeout (`correct_scheme_on_reply_uri`). Session links still use `Abandon` for `released`: switching them stalls `MassTransitSessionLoadTests`.
 13. **SQL semantics follow the Azure-recorded table** — `tests/shared/sql-compat-cases.json` holds real Azure's answer for 478 filter/action cases (`SqlCaseTableTests` runs it at broker level, `SqlCompatTests` through the SDK and, with a connection string, against Azure; `ASB_COMPAT_RECORD=1` records cases not yet verified, `=all` re-records everything). Change SQL behaviour only with a recorded Azure case: the docs are wrong in places (bare `TRUE` is a syntax error, `NULL = NULL` is true, unprefixed names are user properties, `SET sys.To` loses to a sender-set `To`, doubles print with 15 digits as on .NET Framework). The cases were recorded by a throwaway probe against a real namespace; add new ones with `ASB_COMPAT_RECORD=1`.
+14. **AMQP over WebSockets is served by the multiplexer, on the public port** — with `UseDevelopmentEmulator=true` the .NET SDK dials `ws://{Endpoint host}:{Endpoint port}/$servicebus/websocket/` (port 80 if the `Endpoint` has none). The multiplexer reads the HTTP request line; only a `GET` for that path is upgraded (everything read is forwarded unchanged to Kestrel otherwise). After the handshake the WebSocket is a byte stream fed through `ProxyAmqpBidirectional`, so the AMQP header gate (note 11) applies and a backend EOF becomes a WebSocket close. Do not move this into Kestrel: it would bypass that gate. SDK quirks: pyamqp drops the `Endpoint` port for WebSockets (pass `custom_endpoint_address`) and gives the connect 1 s; `@azure/core-amqp` hard-codes `wss://` (pass a `webSocket` constructor that dials `ws://`); Java always layers TLS under WebSockets and can't connect.
+15. **The multiplexer also binds `::1` when bound to loopback** — `localhost` resolves to `::1` first, and Windows takes ~2 s to refuse a connect there before clients fall back to IPv4. That was a 2 s tax on every SDK connection, and pyamqp's 1 s WebSocket connect never got through. Binding `::1` is best effort (skipped silently if the port is taken there).

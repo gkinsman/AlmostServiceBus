@@ -16,6 +16,7 @@ AlmostServiceBus is flexible in how you run it:
 - **No required infrastructure** — runs in-process or as a CLI tool with no SQL Server and no container needed (Docker is available if you want it)
 - **Namespace isolation** —  `SharedAccessKeyName` can be passed an arbitrary value which will create an isolated namespace.
 - **Full AMQP 1.0 protocol** via AMQPNetLite — no HTTP polling or fakes
+- **AMQP over WebSockets** — `ServiceBusTransportType.AmqpWebSockets` works on the same port as plain AMQP (`ws://localhost:5672/$servicebus/websocket/`); see [AMQP over WebSockets](#amqp-over-websockets)
 - **Queues** with PeekLock, dead-lettering, duplicate detection, and max delivery count
 - **Topics & Subscriptions** with SQL and correlation filters, forwarding, fan-out
 - **Sessions** (FIFO) with session locking, next-available-session, isolated delivery, and session state
@@ -158,7 +159,8 @@ UseDevelopmentEmulator=true in the connection string
     ▼
 TcpMultiplexer (port 5672, plaintext) ─── first-byte sniffing
     ├── 0x41 (AMQP)  → plain AMQP backend
-    └── HTTP verb     → plain HTTP backend
+    ├── GET /$servicebus/websocket/ upgrade → WebSocket payload → plain AMQP backend
+    └── other HTTP    → plain HTTP backend
     │
     ├── AMQPNetLite + EmulatorContainer (message send/receive)
     └── Kestrel (management API + dashboard)
@@ -215,7 +217,7 @@ Everything in these tables runs against the emulator in CI on every commit, so t
 
 | CLI argument | Default | Description |
 |-------------|---------|-------------|
-| `--Port` | 5672 | Main public port (plain AMQP + plain HTTP, multiplexed) |
+| `--Port` | 5672 | Main public port (plain AMQP, AMQP over WebSockets and plain HTTP, multiplexed) |
 | `--DashboardPort` | 15672 | Vue dashboard port (0 to disable) |
 | `--AdminTlsEnabled` | `false` | Opt-in switch for the HTTPS admin endpoint. When `false` (default) no TLS listener is bound and no certificate is generated. Set to `true` to enable it. |
 | `--AdminTlsPort` | 5301 | HTTPS admin port for clients that hard-code TLS (Node.js/Java/Python). Only used when `--AdminTlsEnabled true`; `0` also disables it. |
@@ -242,6 +244,25 @@ Mostly useful when running in a container. All are optional.
 | `ASB_RUNNING_IN_CONTAINER` | — | Set to `true` to force container mode when the standard `DOTNET_RUNNING_IN_CONTAINER` flag isn't present (for example on a non–.NET base image). |
 
 `DOTNET_RUNNING_IN_CONTAINER=true` is set automatically by Microsoft's official .NET base images, so container mode is usually detected without any configuration. Loopback addresses (`localhost`, `127.0.0.1`, `0.0.0.0`, `::1`) and `host.docker.internal` always map to the `default` namespace.
+
+## AMQP over WebSockets
+
+Clients that set the WebSocket transport (`ServiceBusTransportType.AmqpWebSockets` in .NET) reach
+the emulator on its **normal public port**. There is no extra listener. With
+`UseDevelopmentEmulator=true` the SDK dials `ws://<host>:<port>/$servicebus/websocket/` (plain
+`ws://`, sub-protocol `AMQPWSB10`), the multiplexer accepts the upgrade, and the WebSocket payload is
+handled exactly like a plain AMQP connection, so every feature that works over TCP works here.
+
+The port comes from the connection string's `Endpoint`, so **keep the port in it**
+(`Endpoint=sb://localhost:5672;…`, as the emulator prints). Without one, a WebSocket client dials
+port 80.
+
+| SDK | How to use it | Verified by |
+|-----|---------------|-------------|
+| .NET `Azure.Messaging.ServiceBus` | `new ServiceBusClient(cs, new ServiceBusClientOptions { TransportType = ServiceBusTransportType.AmqpWebSockets })` | `WebSocketTransportTests` (queues, batches, processor, sessions, topics, `$management` operations, transactions) |
+| Python `azure-servicebus` | `transport_type=TransportType.AmqpOverWebsocket, custom_endpoint_address="sb://localhost:5672"`. pyamqp drops the `Endpoint` port for WebSockets, so it needs the custom endpoint; install `websocket-client` too. | `ASB_TRANSPORT=websockets python smoke.py` in CI |
+| Node.js `@azure/service-bus` | `webSocketOptions: { webSocket: PlainWebSocket }`, where `PlainWebSocket` extends the `ws` package's `WebSocket` and replaces `wss:` with `ws:` in the URL. `@azure/core-amqp` always builds a `wss://` URL, even with `UseDevelopmentEmulator=true`. See [`transport.mjs`](tests/client-sdk-smoke/node/transport.mjs). | `ASB_TRANSPORT=websockets node smoke.mjs` and `concurrent-connections.mjs` in CI |
+| Java `azure-messaging-servicebus` | **Not supported.** The Java SDK always puts TLS under its WebSocket layer, and the emulator's data plane is plaintext. Use `AmqpTransportType.AMQP`. | — |
 
 ## HTTPS admin endpoint (Node.js, Java, Python)
 
