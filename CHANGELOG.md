@@ -4,15 +4,50 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project follows
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.9.0] - 2026-12-12
+
+### Changed
+This brings the emulator closer to a real namespace, but it can surface an
+error that used to be hidden.
+
+- **Sends over 256 KB are rejected.** The broker advertised a 262,144-byte
+  `max-message-size` but never checked it, so an oversized message was stored
+  and delivered. Like Standard-tier Service Bus, it now measures the encoded
+  transfer and refuses anything over the limit with
+  `amqp:link:message-size-exceeded`; the link stays attached, so later sends
+  on it still work. The .NET SDK already checked the limit itself, so this
+  affects clients that don't: the Python SDK's single-message send (now
+  `MessageSizeExceededError`) and raw AMQP clients. Keep payloads under
+  256 KB, as you must against Azure. (#226, #232)
+- **Dependency updates.** System.Security.Cryptography.Pkcs 10.0.16 (#244) and
+  the dashboard's frontend packages: vue 3.5.47, vite 8.4.2, vue-tsc 3.4.1,
+  @vitejs/plugin-vue 6.1.0 (#221, #223, #229, #237, #238, #240, #242, #243).
+  Test, sample and CI only: test SDKs, the NServiceBus transport submodule,
+  client smoke-test packages, GitHub Actions and the OrderFlowDemo sample
+  (#124, #206, #219, #220, #222, #224, #225, #227, #228, #239, #241, #245).
+  No behaviour changes.
 
 ### Fixed
+- **A message sent right at the limit is delivered.** Links the broker sends on
+  now advertise 1 MB, as Azure's do. A message sent at about 256 KB grows once
+  the broker adds its annotations, and the .NET SDK refused it on delivery, so
+  it was accepted but never received. (#232)
+- **Python clients no longer hang on a rejected send.** Every sender-link
+  rejection now carries an empty `info` map, as Azure's do; pyamqp reads it by
+  position and hung without it. This also affected the existing rejection for
+  a missing `SessionId` on a session queue. (#232)
 - **A completed message no longer peeks as active.** A receiver could take and
   complete a message before the send that enqueued it had listed it for peeks;
   the late listing then put it back, so peek showed the settled message as
   active forever, and a test waiting for an empty queue never saw one. Sends
   now list a message before handing it to receivers, on plain and session
   queues alike, which also stops the active count dipping below zero meanwhile.
+  Contributed by @jvalkeejarvi (#246).
+
+### Added
+- **The OrderFlowDemo sample exports OpenTelemetry** tracing, metrics and
+  structured logs to the Aspire dashboard, uses the Aspire 17 project style,
+  and is now built in CI (#230, #233, #235).
 
 ## [0.8.2] - 2026-11-18
 
