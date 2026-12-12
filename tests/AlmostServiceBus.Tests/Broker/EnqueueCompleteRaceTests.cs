@@ -10,8 +10,16 @@ namespace AlmostServiceBus.Tests.Broker;
 /// </summary>
 public class EnqueueCompleteRaceTests
 {
-    // One round hits the window about one time in ten on a 14-core machine.
     private const int Rounds = 30;
+
+    // Caps keep a round's cost the same on any machine: without them a 32-core box sends 320,000
+    // messages a round and the two tests take over a minute.
+    private const int MaxSenders = 16;
+    private const int MaxReceivers = 8;
+    private const int MessagesPerRound = 20_000;
+
+    // A round finishes in well under a second; a lost message would otherwise spin the receivers forever.
+    private static readonly TimeSpan RoundTimeout = TimeSpan.FromSeconds(30);
 
     [Fact]
     public async Task CompletedMessages_ShouldNotPeekAsActive()
@@ -30,18 +38,20 @@ public class EnqueueCompleteRaceTests
     private static async Task<int> StillActiveAfterRoundAsync(bool sessions)
     {
         // More threads than cores, so senders get preempted between handing a message over and listing it.
-        var senders = Environment.ProcessorCount * 2;
-        var receiverCount = Environment.ProcessorCount;
-        const int perSender = 5_000;
+        var senders = Math.Clamp(Environment.ProcessorCount * 2, 4, MaxSenders);
+        var receiverCount = Math.Clamp(Environment.ProcessorCount, 2, MaxReceivers);
+        var perSender = MessagesPerRound / senders;
         var total = senders * perSender;
         using var queue = new QueueEntity("race") { RequiresSession = sessions };
+        using var timeout = new CancellationTokenSource(RoundTimeout);
+        var ct = timeout.Token;
         var completed = 0;
 
         // With sessions, each receiver locks a session of its own, as a session processor does.
         var receivers = Enumerable.Range(0, receiverCount).Select(r => DedicatedThread.Run(() =>
         {
             SessionState? session = null;
-            while (Volatile.Read(ref completed) < total)
+            while (Volatile.Read(ref completed) < total && !ct.IsCancellationRequested)
             {
                 if (sessions && session is null)
                 {
@@ -62,7 +72,7 @@ public class EnqueueCompleteRaceTests
 
         var sending = Enumerable.Range(0, senders).Select(s => DedicatedThread.Run(() =>
         {
-            for (var i = 0; i < perSender; i++)
+            for (var i = 0; i < perSender && !ct.IsCancellationRequested; i++)
             {
                 queue.Enqueue(new BrokeredMessage
                 {
@@ -73,6 +83,9 @@ public class EnqueueCompleteRaceTests
         }));
 
         await Task.WhenAll(sending.Concat(receivers));
+
+        Assert.False(ct.IsCancellationRequested,
+            $"Round timed out after {RoundTimeout.TotalSeconds}s with {Volatile.Read(ref completed)} of {total} messages completed.");
 
         return queue.PeekMessages(total).Count(m => m.State == MessageState.Active);
     }
