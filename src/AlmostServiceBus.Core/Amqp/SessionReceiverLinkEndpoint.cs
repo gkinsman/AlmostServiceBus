@@ -147,7 +147,7 @@ public class SessionReceiverLinkEndpoint : LinkEndpoint
 
                 try
                 {
-                    link.SendMessage(amqpMessage);
+                    ReceiverLinkEndpoint.Deliver(link, _queue, brokered, amqpMessage);
                     _credit.OnSent();
 
                     // ReceiveAndDelete (pre-settled) mode: auto-complete since the client

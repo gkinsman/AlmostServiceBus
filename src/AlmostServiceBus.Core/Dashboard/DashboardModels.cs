@@ -80,3 +80,32 @@ public record MessageInfo(
     string? DeadLetterReason = null,
     string? DeadLetterErrorDescription = null,
     string? DeadLetterSource = null);
+
+/// <summary>
+/// The broker's metrics for the dashboard's Metrics page, read from the emulator's own Meter.
+/// Message counts are running totals since the emulator started (the page derives rates from
+/// successive snapshots, using <paramref name="Timestamp"/>); message holdings are current.
+/// </summary>
+/// <param name="ActiveConnections">Open AMQP connections, across all namespaces.</param>
+/// <param name="Totals">The sum of <paramref name="Namespaces"/>, named <c>*</c>; its links count every link.</param>
+public record BrokerMetrics(
+    DateTimeOffset Timestamp,
+    long ActiveConnections,
+    NamespaceMetrics Totals,
+    List<NamespaceMetrics> Namespaces);
+
+/// <param name="ActiveLinks">Attached links on connections authenticated to this namespace.</param>
+/// <param name="ActiveMessages">Messages waiting or locked, in queues and subscriptions.</param>
+/// <param name="ScheduledMessages">Messages scheduled for later enqueue.</param>
+/// <param name="DeadLetterMessages">Messages in dead-letter queues.</param>
+public record NamespaceMetrics(
+    string Name,
+    long Sent,
+    long Delivered,
+    long Completed,
+    long Abandoned,
+    long DeadLettered,
+    long ActiveLinks,
+    long ActiveMessages,
+    long ScheduledMessages,
+    long DeadLetterMessages);

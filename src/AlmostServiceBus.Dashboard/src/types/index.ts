@@ -107,3 +107,27 @@ export interface EntityGroup {
   topics: TopicInfo[]
   collapsed: boolean
 }
+
+/** One namespace's broker metrics (or their sum, named "*"), from GET /api/dashboard/metrics. */
+export interface NamespaceMetrics {
+  name: string
+  /** Running totals since the emulator started. */
+  sent: number
+  delivered: number
+  completed: number
+  abandoned: number
+  deadLettered: number
+  /** Current values. */
+  activeLinks: number
+  activeMessages: number
+  scheduledMessages: number
+  deadLetterMessages: number
+}
+
+export interface BrokerMetrics {
+  timestamp: string
+  /** Open AMQP connections across all namespaces (a connection's namespace isn't known when it opens). */
+  activeConnections: number
+  totals: NamespaceMetrics
+  namespaces: NamespaceMetrics[]
+}

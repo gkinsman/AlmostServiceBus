@@ -11,6 +11,7 @@ import EntityIcon from './EntityIcon.vue'
 const ns = defineModel<string>('namespace', { required: true })
 const entity = defineModel<string | null>('entity', { required: true })
 const entityType = defineModel<EntityType | null>('entityType', { required: true })
+defineProps<{ metricsActive?: boolean }>()
 const emit = defineEmits<{ select: [] }>()
 
 const sse = inject(sseKey)!
@@ -53,7 +54,7 @@ function shortName(fullName: string) {
 
 <template>
   <div class="sidebar">
-    <NamespaceSelector :namespaces="namespaces" v-model:selected="ns" />
+    <NamespaceSelector :namespaces="namespaces" v-model:selected="ns" :metrics-active="metricsActive" @update:selected="emit('select')" />
 
     <div class="search">
       <input v-model="filter" placeholder="Filter entities..." />

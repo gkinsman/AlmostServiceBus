@@ -29,6 +29,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Compile Include="..\AlmostServiceBus.Tests\TestHelpers\TelemetryCapture.cs" Link="TestHelpers\TelemetryCapture.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\..\src\AlmostServiceBus.TestHost\AlmostServiceBus.TestHost.csproj" />
   </ItemGroup>
 

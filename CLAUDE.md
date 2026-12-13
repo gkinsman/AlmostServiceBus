@@ -43,7 +43,8 @@ privileged port binding.
 - **ManagementLinkEndpoint** (`src/.../Amqp/ManagementLinkEndpoint.cs`) — handles `$management` AMQP operations; rule operations (`add-rule`/`remove-rule`/`enumerate-rules`) live in `RuleManagementHandler`
 - **SQL filters and actions** (`src/.../Broker/Sql/`) — Superpower tokenizer + grammars → AST; `SqlBinder` applies Azure's creation-time checks; `SqlEvaluator`/`SqlValues` evaluate lazily with Azure's semantics (missing property = unknown, C# `null` and operator rules, `SqlEvaluationException` → `FilterException`/`RuleActionException` dead-letters). `RuleEntity` compiles once; `SubscriptionEntity.DeliverMessage` makes one copy per matching action rule plus one plain copy
 - **ManagementApiEndpoints** (`src/.../Management/ManagementApiEndpoints.cs`) — Atom XML REST API with catch-all routes for slashed entity names
-- **Dashboard** (`src/AlmostServiceBus.Dashboard/`) — Vue 3 app on port 15672
+- **Dashboard** (`src/AlmostServiceBus.Dashboard/`) — Vue 3 app on port 15672. `#/metrics` is the cross-namespace Metrics page, fed by `GET /api/dashboard/metrics` (`BrokerMetricsCollector`: one in-process `MeterListener` on the broker's Meter)
+- **OpenTelemetry** (`src/.../Diagnostics/`) — `BrokerTelemetry` holds the `AlmostServiceBus` ActivitySource/Meter and helpers; public names live on `AlmostServiceBusDiagnostics`. Settle spans and counters sit in `QueueEntity`'s settle methods (so link and `$management` settlements both count), send in `SenderLinkEndpoint`, deliver in `ReceiverLinkEndpoint.Deliver`, connection/link counts in `GuidDeliveryTagHandler`. Spans parent on the message's `Diagnostic-Id`. Core has no OTel SDK dependency; the Host's `EmulatorTelemetry` adds OTLP export (`OTEL_EXPORTER_OTLP_ENDPOINT` / `--OtlpEndpoint`), and Aspire calls `WithOtlpExporter()`. Telemetry tests filter by their own namespace: listeners are process-wide. See `docs/opentelemetry.md`
 
 ### Namespace Isolation
 

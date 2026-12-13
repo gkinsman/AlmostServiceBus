@@ -4,7 +4,14 @@ import type { MessageInfo, EntityType } from './types'
 import EntityTree from './components/EntityTree.vue'
 import MessageList from './components/MessageList.vue'
 import MessageDetail from './components/MessageDetail.vue'
+import MetricsPage from './components/metrics/MetricsPage.vue'
 import { useNamespaceSse, sseKey } from './composables/useNamespaceSse'
+
+// '#/metrics' is the cross-namespace metrics page. Namespaces are written without a leading
+// slash ('#ns', '#ns/queue/name'), so a namespace called "metrics" still reads as a namespace.
+const METRICS_HASH = '#/metrics'
+type View = 'browse' | 'metrics'
+const isMetricsHash = () => location.hash === METRICS_HASH
 
 function readHash(): { ns: string; entity?: string; type?: EntityType } {
   const hash = location.hash.replace(/^#\/?/, '')
@@ -21,7 +28,8 @@ function readHash(): { ns: string; entity?: string; type?: EntityType } {
   return { ns }
 }
 
-const initial = readHash()
+const view = shallowRef<View>(isMetricsHash() ? 'metrics' : 'browse')
+const initial = isMetricsHash() ? { ns: 'default' } : readHash()
 const selectedNamespace = shallowRef(initial.ns)
 const selectedEntity = shallowRef<string | null>(initial.entity ?? null)
 const selectedEntityType = shallowRef<EntityType | null>(initial.type ?? null)
@@ -29,6 +37,10 @@ const selectedMessage = shallowRef<MessageInfo | null>(null)
 
 // Sync state → URL hash
 function updateHash() {
+  if (view.value === 'metrics') {
+    location.hash = METRICS_HASH
+    return
+  }
   const ns = encodeURIComponent(selectedNamespace.value)
   if (selectedEntity.value && selectedEntityType.value) {
     const entity = encodeURIComponent(selectedEntity.value)
@@ -38,10 +50,26 @@ function updateHash() {
   }
 }
 
-watch([selectedNamespace, selectedEntity, selectedEntityType], updateHash)
+watch([view, selectedNamespace, selectedEntity, selectedEntityType], updateHash)
+
+// Picking a namespace in the sidebar leaves the metrics page.
+watch(selectedNamespace, () => { view.value = 'browse' })
+
+function openNamespace(ns: string) {
+  selectedNamespace.value = ns
+  selectedEntity.value = null
+  selectedEntityType.value = null
+  selectedMessage.value = null
+  view.value = 'browse'
+}
 
 // Sync URL hash → state (browser back/forward)
 function onHashChange() {
+  if (isMetricsHash()) {
+    view.value = 'metrics'
+    return
+  }
+  view.value = 'browse'
   const { ns, entity, type } = readHash()
   if (ns !== selectedNamespace.value) selectedNamespace.value = ns
   selectedEntity.value = entity ?? null
@@ -69,8 +97,11 @@ onUnmounted(() => sse.disconnect())
       v-model:namespace="selectedNamespace"
       v-model:entity="selectedEntity"
       v-model:entityType="selectedEntityType"
-      @select="selectedMessage = null"
+      :metrics-active="view === 'metrics'"
+      @select="selectedMessage = null; view = 'browse'"
     />
+    <MetricsPage v-if="view === 'metrics'" @open-namespace="openNamespace" />
+    <template v-else>
     <MessageList
       v-if="selectedEntity"
       :namespace="selectedNamespace"
@@ -86,6 +117,7 @@ onUnmounted(() => sse.disconnect())
     <div v-if="!selectedEntity" class="empty-state">
       <p>Select an entity from the sidebar to browse messages</p>
     </div>
+    </template>
   </div>
 </template>
 

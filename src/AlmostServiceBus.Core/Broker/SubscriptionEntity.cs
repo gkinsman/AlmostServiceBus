@@ -18,6 +18,7 @@ public sealed class SubscriptionEntity
         Name = name;
         TopicName = topicName;
         Queue = new QueueEntity($"{topicName}/Subscriptions/{name}");
+        Queue.SetTelemetryIdentity(topicName, name);
 
         // Every subscription starts with a single "$Default" TrueFilter rule.
         var defaultRule = new RuleEntity { Name = "$Default", FilterType = FilterType.TrueFilter };
