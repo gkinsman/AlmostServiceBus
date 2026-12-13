@@ -21,8 +21,12 @@ public class SessionReceiverLinkEndpoint : LinkEndpoint
     private readonly bool _preSettled;
     private readonly Broker.Transactions.TransactionManager? _transactions;
     private readonly ReceiverLinkEndpoint.CreditShadow _credit = new();
+    // The receiver that holds the session lock: the endpoint is created right after the accept.
+    private readonly string? _lockOwner;
     private CancellationTokenSource? _pumpCts;
     private Task? _pumpTask;
+    private Timer? _lockWatch;
+    private ListenerLink? _link;
 
     public SessionReceiverLinkEndpoint(QueueEntity queue, BrokerSessionState session, bool preSettled = false, Broker.Transactions.TransactionManager? transactions = null)
     {
@@ -30,6 +34,53 @@ public class SessionReceiverLinkEndpoint : LinkEndpoint
         _session = session;
         _preSettled = preSettled;
         _transactions = transactions;
+        _lockOwner = session.LockedBy;
+    }
+
+    /// <summary>
+    /// Detaches the link with com.microsoft:session-lock-lost once the session lock runs out
+    /// without being renewed, as real Service Bus does. The .NET SDK then treats the session
+    /// receiver as closed; without the detach it kept receiving and settling on a lock it no
+    /// longer held. Call once the attach has completed.
+    /// </summary>
+    internal void WatchSessionLock(ListenerLink link)
+    {
+        _link = link;
+        _lockWatch = new Timer(_ => CheckSessionLock(), null, UntilLockExpiry(), Timeout.InfiniteTimeSpan);
+    }
+
+    private TimeSpan UntilLockExpiry()
+    {
+        var remaining = _session.LockedUntil - DateTimeOffset.UtcNow;
+        // A little past the deadline, so a lock that is exactly due counts as expired.
+        return remaining > TimeSpan.Zero ? remaining + TimeSpan.FromMilliseconds(10) : TimeSpan.FromMilliseconds(10);
+    }
+
+    private void CheckSessionLock()
+    {
+        try
+        {
+            var link = _link;
+            if (link is null || link.IsClosed)
+                return;
+
+            if (SessionManager.IsHeldBy(_session, _lockOwner))
+            {
+                _lockWatch?.Change(UntilLockExpiry(), Timeout.InfiniteTimeSpan);
+                return;
+            }
+
+            Log.LogDebug("Session lock for '{SessionId}' on queue '{Queue}' ran out; detaching the receiver link",
+                _session.SessionId, _queue.Name);
+            link.Close(TimeSpan.Zero, new Error(new Symbol("com.microsoft:session-lock-lost"))
+            {
+                Description = $"The session lock has expired on the MessageSession. Accept a new MessageSession. Session '{_session.SessionId}'."
+            });
+        }
+        catch (Exception ex)
+        {
+            Log.LogDebug(ex, "Session lock watch failed for session '{SessionId}'", _session.SessionId);
+        }
     }
 
     public override void OnFlow(FlowContext flowContext)
@@ -145,7 +196,7 @@ public class SessionReceiverLinkEndpoint : LinkEndpoint
         // rollback nothing is applied and the session lock governs redelivery.
         if (dispositionContext.DeliveryState is global::Amqp.Transactions.TransactionalState txnState)
         {
-            EnlistTransactionalSettlement(dispositionContext, txnState, lockToken);
+            ReceiverLinkEndpoint.EnlistTransactionalSettlement(_queue, _transactions, dispositionContext, txnState, lockToken, ApplySettlement);
             return;
         }
 
@@ -156,23 +207,10 @@ public class SessionReceiverLinkEndpoint : LinkEndpoint
 
             ReceiverLinkEndpoint.SettleWithClientOutcome(dispositionContext);
         }
-        catch (MessageLockLostException)
+        catch (MessageLockLostException ex)
         {
-            Log.LogDebug("DISP lock={LockToken} LOCK EXPIRED (re-enqueued) queue='{Queue}'", lockToken, _queue.Name);
-            try
-            {
-                dispositionContext.Link.DisposeMessage(dispositionContext.Message, new Rejected
-                {
-                    Error = new Error(new Symbol("com.microsoft:message-lock-lost"))
-                    {
-                        Description = "The lock supplied is invalid. Either the lock expired, or the message has already been removed from the queue."
-                    }
-                }, true);
-            }
-            catch (Exception ex)
-            {
-                Log.LogDebug(ex, "Failed to send lock-lost rejection for session '{SessionId}'", _session.SessionId);
-            }
+            Log.LogDebug("DISP lock={LockToken} LOCK LOST session='{SessionId}' queue='{Queue}'", lockToken, _session.SessionId, _queue.Name);
+            ReceiverLinkEndpoint.RejectLockLost(dispositionContext, ex);
         }
         catch (Exception ex)
         {
@@ -221,49 +259,6 @@ public class SessionReceiverLinkEndpoint : LinkEndpoint
         }
     }
 
-    /// <summary>
-    /// Buffers a transactional settlement so it is applied only on commit, then echoes a
-    /// transactional disposition.
-    /// </summary>
-    private void EnlistTransactionalSettlement(
-        DispositionContext dispositionContext,
-        global::Amqp.Transactions.TransactionalState txnState,
-        string? lockToken)
-    {
-        if (_transactions is null || lockToken is null)
-        {
-            dispositionContext.Complete();
-            return;
-        }
-
-        var outcome = txnState.Outcome ?? new Accepted();
-        var token = lockToken;
-
-        try
-        {
-            // Don't swallow a settlement failure at commit: let it surface so the discharge is
-            // rejected rather than reported as a clean commit that silently dropped the work.
-            _transactions.Enlist(txnState.TxnId, commit: () => ApplySettlement(token, outcome));
-        }
-        catch (Broker.Transactions.TransactionNotFoundException)
-        {
-            dispositionContext.Link.DisposeMessage(dispositionContext.Message, new Rejected
-            {
-                Error = new Error(new Symbol("amqp:transaction-unknown-id"))
-                {
-                    Description = "Unknown or already-discharged transaction id."
-                }
-            }, true);
-            return;
-        }
-
-        dispositionContext.Link.DisposeMessage(dispositionContext.Message, new global::Amqp.Transactions.TransactionalState
-        {
-            TxnId = txnState.TxnId,
-            Outcome = outcome
-        }, true);
-    }
-
     public override void OnLinkClosed(ListenerLink link, Error error)
     {
         try
@@ -271,6 +266,8 @@ public class SessionReceiverLinkEndpoint : LinkEndpoint
             _pumpCts?.Cancel();
             _pumpCts?.Dispose();
             _pumpCts = null;
+            _lockWatch?.Dispose();
+            _lockWatch = null;
 
             // Release the session lock so a new receiver can pick up this session
             // immediately. Under high load (e.g. connection resets), holding the lock
@@ -289,7 +286,8 @@ public class SessionReceiverLinkEndpoint : LinkEndpoint
             // reclaiming is safe.
             try
             {
-                _queue.Sessions?.ReleaseSession(_session.SessionId);
+                // Only our own lock: if it expired, another receiver may hold the session now.
+                _queue.Sessions?.ReleaseSession(_session.SessionId, _lockOwner);
                 Log.LogDebug("Released session lock for session '{SessionId}' on link close (error={Error})",
                     _session.SessionId, error?.Description);
             }

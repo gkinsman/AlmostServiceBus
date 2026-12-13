@@ -55,7 +55,7 @@ public class SessionState
             return false;
 
         _lockedBy = receiverId;
-        Interlocked.Exchange(ref _lockedUntilTicks, DateTimeOffset.UtcNow.Add(duration).UtcTicks);
+        Interlocked.Exchange(ref _lockedUntilTicks, LockDeadline.Next(LockedUntil, duration).UtcTicks);
         return true;
     }
 
@@ -79,7 +79,7 @@ public class SessionState
         if (!IsLocked)
             return null;
 
-        var newExpiry = DateTimeOffset.UtcNow.Add(duration);
+        var newExpiry = LockDeadline.Next(LockedUntil, duration);
         Interlocked.Exchange(ref _lockedUntilTicks, newExpiry.UtcTicks);
         return newExpiry;
     }
@@ -202,6 +202,24 @@ public class SessionManager
                 session.Unlock();
         }
     }
+
+    /// <summary>
+    /// Releases the session lock if <paramref name="receiverId"/> still holds it. A receiver whose
+    /// lock expired must not, on closing, release the lock another receiver has since taken.
+    /// </summary>
+    public void ReleaseSession(string sessionId, string? receiverId)
+    {
+        lock (_acceptLock)
+        {
+            if (_sessions.TryGetValue(sessionId, out var session)
+                && (receiverId is null || string.Equals(session.LockedBy, receiverId, StringComparison.Ordinal)))
+                session.Unlock();
+        }
+    }
+
+    /// <summary>Whether <paramref name="receiverId"/> holds an unexpired lock on the session.</summary>
+    public static bool IsHeldBy(SessionState session, string? receiverId) =>
+        session.IsLocked && string.Equals(session.LockedBy, receiverId, StringComparison.Ordinal);
 
     /// <summary>
     /// Extends the session lock duration.

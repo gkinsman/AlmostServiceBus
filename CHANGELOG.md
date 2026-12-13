@@ -6,6 +6,10 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+Lock deadlines now behave as on a real namespace. New conformance tests check
+each rule below against both the emulator and real Azure Service Bus, which
+is the reference. Some of these surface errors that the emulator used to hide.
+
 ### Added
 - **AMQP over WebSockets.** Clients using the WebSocket transport
   (`ServiceBusTransportType.AmqpWebSockets` in .NET) now connect. With
@@ -19,6 +23,28 @@ All notable changes to this project are documented here. The format is based on
   WebSocket constructor that dials `ws://` (see the README). The Java SDK
   always uses TLS for WebSockets, so it can't connect this way.
 
+### Changed
+- **Settling a message whose lock has run out fails at once.** Complete,
+  dead-letter and defer refuse an expired lock with `MessageLockLost`, on the
+  receive link and through `$management`, even before the lock sweep has
+  reclaimed the message, and the message goes straight back to the queue.
+  Previously only a link complete checked the deadline. An abandon is still
+  accepted after expiry, as Azure accepts it.
+- **Unknown or already-settled lock tokens fail with `MessageLockLost`.**
+  Completing, dead-lettering or deferring a lock token the queue doesn't hold
+  (settled twice, or already settled through `$management`) used to succeed
+  silently.
+- **A session receiver whose session lock runs out is detached** with
+  `com.microsoft:session-lock-lost`. The .NET SDK then treats the receiver as
+  closed, and receive, settle and renew throw `ObjectDisposedException`. A
+  settle through `$management` gets `SessionLockLost`, abandon included.
+  Previously the receiver kept working on a lock it no longer held.
+- **Transactions check the lock when the settle arrives, not at commit.** A
+  transactional settle against an expired lock fails with `MessageLockLost`,
+  and the transaction's commit then fails too. A settle accepted while the lock
+  held now commits even if the lock runs out before the commit; it used to be
+  rolled back.
+
 ### Fixed
 - **No more 2-second connect delay on Windows.** When the public port (and
   5300) is bound to loopback, the emulator now listens on `::1` as well as
@@ -26,6 +52,24 @@ All notable changes to this project are documented here. The format is based on
   every client connecting to `localhost` first tried `::1` and waited about
   2 seconds for Windows to refuse. The Python SDK's WebSocket transport, which
   gives the connect 1 second, could not reach `localhost` at all.
+- **Renewing a lock always moves `LockedUntil` forward.** Message and session
+  locks renewed within the same millisecond used to report the same expiry.
+  Expiries now carry the millisecond precision clients see.
+- **`$management` settles get a reply when the lock is lost.** An
+  `update-disposition` against a lost lock threw inside the handler and never
+  answered, so the client waited out its whole timeout. It now answers 410
+  with `message-lock-lost` (`session-lock-lost` on a session queue). Any other
+  failure in a management operation now gets a 500 reply instead of silence.
+- **Deferred messages fetched by sequence number can be settled.** The reply
+  lacked the lock token, so the .NET SDK treated the message as peeked and
+  refused to settle it. Completing a deferred message now also removes it, and
+  abandoning it or letting its lock expire leaves it deferred instead of
+  returning it to the active queue.
+- **A session's messages keep their order after a lost lock.** A message
+  reclaimed from an expired or closed session receiver went back after a
+  one-second delay, so the session's next message could be delivered first.
+- **A receiver closing after its session lock expired no longer releases the
+  lock that another receiver has since taken.**
 
 ## [0.9.0] - 2026-12-12
 
