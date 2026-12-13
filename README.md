@@ -27,7 +27,7 @@ AlmostServiceBus is flexible in how you run it:
 - **Management API** — Atom XML REST API for queue/topic/subscription CRUD
 - **Plaintext, MS-emulator compatible** — clients connect with `UseDevelopmentEmulator=true`, the same flag used with Microsoft's official Service Bus emulator. No TLS or dev cert needed for .NET. For the Node.js/Java/Python admin clients that require HTTPS, an **opt-in** TLS admin endpoint (port 5301, enabled with `--AdminTlsEnabled true`) is available with a generate-once CA or a certificate you supply.
 - **Container-ready** — ships with a Dockerfile and auto-detects when it runs in a container: binds `0.0.0.0`, advertises its container hostname, and maps it (plus configurable aliases via `ASB_HOST`) to the `default` namespace
-- **Vue diagnostic dashboard** on port 15672, with a live cross-namespace Metrics page (message rates, connections, links and queue depth)
+- **Vue diagnostic dashboard** on port 15672, with a live cross-namespace Metrics page: five-minute charts of message rates, queue depth, connections and links
 - **OpenTelemetry** — broker spans (send, publish, deliver, settle, management, transactions) that join the client's trace through the message's `Diagnostic-Id`, and metrics (message counts, connections, links, queue depth). Shown in the Aspire dashboard out of the box; see [OpenTelemetry](#opentelemetry)
 
 

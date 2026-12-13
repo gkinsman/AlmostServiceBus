@@ -109,6 +109,15 @@ export interface EntityGroup {
 }
 
 /** One namespace's broker metrics (or their sum, named "*"), from GET /api/dashboard/metrics. */
+/** Messages per second over the emulator's last sampling interval. */
+export interface MessageRates {
+  sent: number
+  delivered: number
+  completed: number
+  abandoned: number
+  deadLettered: number
+}
+
 export interface NamespaceMetrics {
   name: string
   /** Running totals since the emulator started. */
@@ -122,6 +131,19 @@ export interface NamespaceMetrics {
   activeMessages: number
   scheduledMessages: number
   deadLetterMessages: number
+  rates: MessageRates
+}
+
+/** One sample, overall or of one namespace, taken by the emulator every `intervalMs`. */
+export interface MetricsPoint {
+  timestamp: string
+  rates: MessageRates
+  /** Overall only: connections belong to no namespace, so a namespace's points have null. */
+  activeConnections: number | null
+  activeLinks: number
+  activeMessages: number
+  scheduledMessages: number
+  deadLetterMessages: number
 }
 
 export interface BrokerMetrics {
@@ -130,4 +152,9 @@ export interface BrokerMetrics {
   activeConnections: number
   totals: NamespaceMetrics
   namespaces: NamespaceMetrics[]
+  /** Oldest first: the whole window, or only the samples after `since`; overall, or `historyNamespace`'s. */
+  history: MetricsPoint[]
+  historyNamespace: string | null
+  intervalMs: number
+  windowMs: number
 }

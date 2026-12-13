@@ -17,8 +17,9 @@ is the reference. Some of these surface errors that the emulator used to hide.
   Spans cover send, topic fan-out, deliver, settle, `$management` and HTTP
   management operations, and transactions, following the OpenTelemetry
   messaging conventions. Refused operations (a lost lock, a disabled
-  entity) end their span with an error. They are parented on the message's `Diagnostic-Id`
-  (or `traceparent`), so they appear inside the client's trace. Metrics
+  entity) end their span with an error. Spans are parented on the message's
+  `Diagnostic-Id` (or `traceparent`), so they appear inside the client's
+  trace. Metrics
   count messages sent, delivered, completed, abandoned, released, deferred,
   dead-lettered (by cause) and expired, open connections and links, and
   report queue depth per entity. Under Aspire the emulator exports to the
@@ -26,14 +27,22 @@ is the reference. Some of these surface errors that the emulator used to hide.
   `OTEL_EXPORTER_OTLP_ENDPOINT` or the new `--OtlpEndpoint` is set.
   See [docs/opentelemetry.md](docs/opentelemetry.md).
 - **Metrics page in the dashboard.** A *Metrics* entry beside the namespace
-  selector (`#/metrics`) shows live figures across all namespaces: messages
-  sent, delivered, completed, abandoned and dead-lettered per second; open
-  connections and links; and active, scheduled and dead-letter messages, each
-  with a five-minute sparkline. A table breaks the same figures down by
-  namespace, and clicking a row opens that namespace. The page reads the new
-  `GET /api/dashboard/metrics`, which takes its numbers from the broker's own
-  `Meter` in-process; `GET /api/dashboard/diagnostics` now includes the same
-  snapshot under `broker`.
+  selector (`#/metrics`) charts the last five minutes across all namespaces:
+  messages sent, delivered, completed, abandoned and dead-lettered per second;
+  active, scheduled and dead-letter messages; and open connections and links.
+  Hover a chart (or focus it and use the arrow keys) for a crosshair and the
+  exact values at that moment, and click a legend entry to hide a series.
+  Compact tiles above the charts give the current values, and a table below
+  breaks them down by namespace. Clicking a row drills into that namespace's
+  own charts (`#/metrics/<namespace>`), with a link back to all namespaces and
+  a smaller link to its entities; connections aren't tied to a namespace, so
+  that view shows links only. The emulator samples these figures every
+  2 seconds and keeps five minutes of history, so the charts are full the
+  moment the page opens, even after a reload. The page reads the new
+  `GET /api/dashboard/metrics` (with `?since=` for only the newer samples and
+  `?namespace=` for one namespace's history), which takes its numbers from
+  the broker's own `Meter` in-process; `GET /api/dashboard/diagnostics` now
+  includes the current figures under `broker`.
 - **AMQP over WebSockets.** Clients using the WebSocket transport
   (`ServiceBusTransportType.AmqpWebSockets` in .NET) now connect. With
   `UseDevelopmentEmulator=true` the SDKs dial

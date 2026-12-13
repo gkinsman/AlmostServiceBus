@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import type { NamespaceRow, RateKey } from '../../composables/useBrokerMetrics'
+import type { RateKey } from '../../composables/useBrokerMetrics'
+import type { NamespaceMetrics } from '../../types'
 import { formatCount, formatRate } from '../../utils/format'
 
-defineProps<{ rows: readonly NamespaceRow[] }>()
+defineProps<{ rows: readonly NamespaceMetrics[] }>()
 const emit = defineEmits<{ open: [namespace: string] }>()
 
 const rateColumns: { key: RateKey; label: string }[] = [
@@ -32,7 +33,7 @@ const rateColumns: { key: RateKey; label: string }[] = [
       </tr>
       <tr
         v-for="row in rows" :key="row.name"
-        tabindex="0" :title="`Open ${row.name}`"
+        tabindex="0" :title="`Show the metrics of ${row.name}`"
         @click="emit('open', row.name)"
         @keydown.enter="emit('open', row.name)"
       >
@@ -54,15 +55,16 @@ const rateColumns: { key: RateKey; label: string }[] = [
 <style scoped>
 .ns-table { width: 100%; border-collapse: collapse; font-size: 11px; font-variant-numeric: tabular-nums; }
 th {
-  position: sticky; top: 0; background: var(--bg-crust); color: var(--text-muted);
+  position: sticky; top: 0; background: var(--chart-surface); color: var(--chart-ink-2);
   font-weight: 600; font-size: 10px; text-transform: uppercase; letter-spacing: 0.03em;
-  padding: 7px 10px; text-align: right; border-bottom: 1px solid var(--border); white-space: nowrap;
+  padding: 8px 10px; text-align: right; border-bottom: 1px solid var(--chart-axis); white-space: nowrap;
 }
-td { padding: 7px 10px; text-align: right; border-bottom: 1px solid var(--border-subtle); color: var(--text); white-space: nowrap; }
+td { padding: 7px 10px; text-align: right; border-bottom: 1px solid var(--chart-grid); color: var(--chart-ink); white-space: nowrap; }
+tbody tr:last-child td { border-bottom: none; }
 .name-col { text-align: left; max-width: 320px; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
 tbody tr { cursor: pointer; transition: background 0.1s; }
-tbody tr:hover, tbody tr:focus-visible { background: var(--bg-surface); outline: none; }
-td.zero { color: var(--text-muted); }
-td.warn { color: var(--red); font-weight: 600; }
-td.empty { text-align: center; color: var(--text-muted); cursor: default; }
+tbody tr:hover, tbody tr:focus-visible { background: rgba(255, 255, 255, 0.05); outline: none; }
+td.zero { color: var(--chart-ink-3); }
+td.warn { font-weight: 700; }
+td.empty { text-align: center; color: var(--chart-ink-2); cursor: default; }
 </style>

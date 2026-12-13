@@ -11,7 +11,8 @@ namespace AlmostServiceBus.Core.Diagnostics;
 /// Metrics page. One listener for the whole process keeps running totals of the counters per
 /// namespace, and the live connection and link counts; the queue-depth gauge is read when a
 /// snapshot is taken. Totals start when the listener does, so start it before the broker
-/// takes traffic (<see cref="DashboardApiEndpoints.MapDashboardApi"/> does).
+/// takes traffic (<see cref="DashboardApiEndpoints.MapDashboardApi"/> does, along with the
+/// <see cref="BrokerMetricsSampler"/> that keeps the page's history).
 /// </summary>
 internal sealed class BrokerMetricsCollector
 {
@@ -105,10 +106,11 @@ internal sealed class BrokerMetricsCollector
 
     /// <summary>
     /// Running totals and current depths for every namespace of <paramref name="registry"/>, and
-    /// their sum. Connections and links are counted across the process: a connection opens before
-    /// its namespace is known.
+    /// their sum, stamped <paramref name="at"/> (default: now). Connections and links are counted
+    /// across the process: a connection opens before its namespace is known. Rates and history
+    /// are left empty; <see cref="BrokerMetricsSampler"/> fills them in.
     /// </summary>
-    public BrokerMetrics Snapshot(NamespaceRegistry registry)
+    public BrokerMetrics Snapshot(NamespaceRegistry registry, DateTimeOffset? at = null)
     {
         Dictionary<string, Depth> depths;
         lock (_scrapeLock)
@@ -128,15 +130,16 @@ internal sealed class BrokerMetricsCollector
                 return new NamespaceMetrics(name,
                     Interlocked.Read(ref c.Sent), Interlocked.Read(ref c.Delivered), Interlocked.Read(ref c.Completed),
                     Interlocked.Read(ref c.Abandoned), Interlocked.Read(ref c.DeadLettered), Interlocked.Read(ref c.Links),
-                    d.Active, d.Scheduled, d.DeadLettered);
+                    d.Active, d.Scheduled, d.DeadLettered, MessageRates.Zero);
             })
             .ToList();
 
         var totals = new NamespaceMetrics("*",
             rows.Sum(r => r.Sent), rows.Sum(r => r.Delivered), rows.Sum(r => r.Completed),
             rows.Sum(r => r.Abandoned), rows.Sum(r => r.DeadLettered), Interlocked.Read(ref _links),
-            rows.Sum(r => r.ActiveMessages), rows.Sum(r => r.ScheduledMessages), rows.Sum(r => r.DeadLetterMessages));
+            rows.Sum(r => r.ActiveMessages), rows.Sum(r => r.ScheduledMessages), rows.Sum(r => r.DeadLetterMessages),
+            MessageRates.Zero);
 
-        return new BrokerMetrics(DateTimeOffset.UtcNow, Interlocked.Read(ref _connections), totals, rows);
+        return new BrokerMetrics(at ?? DateTimeOffset.UtcNow, Interlocked.Read(ref _connections), totals, rows, [], 0, 0);
     }
 }

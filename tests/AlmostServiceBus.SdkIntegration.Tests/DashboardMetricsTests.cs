@@ -121,4 +121,55 @@ public class DashboardMetricsTests : IAsyncLifetime
             .Single(n => n.GetProperty("name").GetString() == _fixture.Namespace);
         Assert.Equal(1, Long(row, "sent"));
     }
+
+    [Fact]
+    public async Task Metrics_CarryTheSampledHistory_AndRatesFromIt()
+    {
+        _fixture.GetNamespaceContext().CreateQueue("sampled");
+        var sender = _client.CreateSender("sampled");
+
+        // The dashboard's sampler runs every 2s from startup; keep sending until a sample has
+        // seen this namespace's traffic.
+        JsonElement metrics = default, row = default;
+        var deadline = DateTime.UtcNow.AddSeconds(20);
+        do
+        {
+            await sender.SendMessageAsync(new ServiceBusMessage("x"));
+            await Task.Delay(250);
+            (metrics, row) = await GetMetricsAsync();
+        }
+        while (row.GetProperty("rates").GetProperty("sent").GetDouble() == 0 && DateTime.UtcNow < deadline);
+
+        Assert.True(row.GetProperty("rates").GetProperty("sent").GetDouble() > 0);
+        Assert.Equal(2000, metrics.GetProperty("intervalMs").GetInt32());
+        Assert.Equal(300_000, metrics.GetProperty("windowMs").GetInt32());
+
+        var history = metrics.GetProperty("history").EnumerateArray().ToList();
+        Assert.NotEmpty(history);
+        var stamps = history.Select(p => p.GetProperty("timestamp").GetDateTimeOffset()).ToList();
+        Assert.Equal(stamps.Order(), stamps);
+        Assert.True(history[^1].GetProperty("rates").GetProperty("sent").GetDouble() > 0);
+
+        // ?since= returns only the samples taken after the one the page already has.
+        var last = Uri.EscapeDataString(history[^1].GetProperty("timestamp").GetString()!);
+        var newer = await _http.GetFromJsonAsync<JsonElement>($"{Api}/metrics?since={last}");
+        Assert.All(newer.GetProperty("history").EnumerateArray(),
+            p => Assert.True(p.GetProperty("timestamp").GetDateTimeOffset() > stamps[^1]));
+
+        // ?namespace= swaps in that namespace's history; connections belong to none, so it has none.
+        var own = await _http.GetFromJsonAsync<JsonElement>(
+            $"{Api}/metrics?namespace={Uri.EscapeDataString(_fixture.Namespace)}");
+        Assert.Equal(_fixture.Namespace, own.GetProperty("historyNamespace").GetString());
+        var ownHistory = own.GetProperty("history").EnumerateArray().ToList();
+        Assert.Contains(ownHistory, p => p.GetProperty("rates").GetProperty("sent").GetDouble() > 0);
+        Assert.All(ownHistory, p => Assert.Equal(JsonValueKind.Null, p.GetProperty("activeConnections").ValueKind));
+    }
+
+    [Fact]
+    public async Task Diagnostics_LeaveOutTheHistory()
+    {
+        var diagnostics = await _http.GetFromJsonAsync<JsonElement>($"{Api}/diagnostics");
+
+        Assert.Equal(0, diagnostics.GetProperty("broker").GetProperty("history").GetArrayLength());
+    }
 }

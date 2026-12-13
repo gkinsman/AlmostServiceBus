@@ -42,7 +42,17 @@ export const api = {
   getNamespaces: () => get<NamespaceInfo[]>('/namespaces'),
 
   /** Broker metrics across all namespaces: running totals and current holdings. */
-  getMetrics: (signal?: AbortSignal) => get<BrokerMetrics>('/metrics', signal),
+  /**
+   * With `since`, the history holds only the samples taken after it; with `namespace`, it is
+   * that namespace's history instead of the overall one.
+   */
+  getMetrics: (options: { since?: string; namespace?: string | null } = {}, signal?: AbortSignal) => {
+    const query = new URLSearchParams()
+    if (options.since) query.set('since', options.since)
+    if (options.namespace) query.set('namespace', options.namespace)
+    const qs = query.toString()
+    return get<BrokerMetrics>(qs ? `/metrics?${qs}` : '/metrics', signal)
+  },
 
   getEntities: (ns: string) => get<EntityOverview>(`/namespaces/${seg(ns)}/entities`),
 

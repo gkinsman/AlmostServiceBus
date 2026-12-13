@@ -7,11 +7,20 @@ import MessageDetail from './components/MessageDetail.vue'
 import MetricsPage from './components/metrics/MetricsPage.vue'
 import { useNamespaceSse, sseKey } from './composables/useNamespaceSse'
 
-// '#/metrics' is the cross-namespace metrics page. Namespaces are written without a leading
-// slash ('#ns', '#ns/queue/name'), so a namespace called "metrics" still reads as a namespace.
+// '#/metrics' is the metrics page for all namespaces, '#/metrics/<namespace>' for one. Namespaces
+// are written without a leading slash ('#ns', '#ns/queue/name'), so a namespace called "metrics"
+// still reads as a namespace.
 const METRICS_HASH = '#/metrics'
 type View = 'browse' | 'metrics'
-const isMetricsHash = () => location.hash === METRICS_HASH
+
+/** The metrics namespace in the hash (null: all namespaces), or undefined when it isn't a metrics hash. */
+function readMetricsHash(): string | null | undefined {
+  const hash = location.hash
+  if (hash === METRICS_HASH) return null
+  if (!hash.startsWith(`${METRICS_HASH}/`)) return undefined
+  const ns = decodeURIComponent(hash.slice(METRICS_HASH.length + 1))
+  return ns || null
+}
 
 function readHash(): { ns: string; entity?: string; type?: EntityType } {
   const hash = location.hash.replace(/^#\/?/, '')
@@ -28,8 +37,10 @@ function readHash(): { ns: string; entity?: string; type?: EntityType } {
   return { ns }
 }
 
-const view = shallowRef<View>(isMetricsHash() ? 'metrics' : 'browse')
-const initial = isMetricsHash() ? { ns: 'default' } : readHash()
+const initialMetrics = readMetricsHash()
+const view = shallowRef<View>(initialMetrics !== undefined ? 'metrics' : 'browse')
+const metricsNamespace = shallowRef<string | null>(initialMetrics ?? null)
+const initial = initialMetrics !== undefined ? { ns: 'default' } : readHash()
 const selectedNamespace = shallowRef(initial.ns)
 const selectedEntity = shallowRef<string | null>(initial.entity ?? null)
 const selectedEntityType = shallowRef<EntityType | null>(initial.type ?? null)
@@ -38,7 +49,9 @@ const selectedMessage = shallowRef<MessageInfo | null>(null)
 // Sync state → URL hash
 function updateHash() {
   if (view.value === 'metrics') {
-    location.hash = METRICS_HASH
+    location.hash = metricsNamespace.value === null
+      ? METRICS_HASH
+      : `${METRICS_HASH}/${encodeURIComponent(metricsNamespace.value)}`
     return
   }
   const ns = encodeURIComponent(selectedNamespace.value)
@@ -50,10 +63,16 @@ function updateHash() {
   }
 }
 
-watch([view, selectedNamespace, selectedEntity, selectedEntityType], updateHash)
+watch([view, metricsNamespace, selectedNamespace, selectedEntity, selectedEntityType], updateHash)
 
 // Picking a namespace in the sidebar leaves the metrics page.
 watch(selectedNamespace, () => { view.value = 'browse' })
+
+// The Metrics page's own navigation: all namespaces, or one.
+function showMetrics(ns: string | null) {
+  metricsNamespace.value = ns
+  view.value = 'metrics'
+}
 
 function openNamespace(ns: string) {
   selectedNamespace.value = ns
@@ -65,8 +84,9 @@ function openNamespace(ns: string) {
 
 // Sync URL hash → state (browser back/forward)
 function onHashChange() {
-  if (isMetricsHash()) {
-    view.value = 'metrics'
+  const metrics = readMetricsHash()
+  if (metrics !== undefined) {
+    showMetrics(metrics)
     return
   }
   view.value = 'browse'
@@ -100,7 +120,10 @@ onUnmounted(() => sse.disconnect())
       :metrics-active="view === 'metrics'"
       @select="selectedMessage = null; view = 'browse'"
     />
-    <MetricsPage v-if="view === 'metrics'" @open-namespace="openNamespace" />
+    <MetricsPage
+      v-if="view === 'metrics'" :namespace="metricsNamespace"
+      @drill="showMetrics" @browse-entities="openNamespace"
+    />
     <template v-else>
     <MessageList
       v-if="selectedEntity"
