@@ -202,10 +202,16 @@ public class SessionReceiverLinkEndpoint : LinkEndpoint
 
         try
         {
+            _queue.ThrowIfReceiveDisabled();
             if (lockToken is not null && dispositionContext.DeliveryState is not null)
                 ApplySettlement(lockToken, dispositionContext.DeliveryState);
 
             ReceiverLinkEndpoint.SettleWithClientOutcome(dispositionContext);
+        }
+        catch (EntityDisabledException ex)
+        {
+            // Real Service Bus refuses settlement while the entity does not allow receives.
+            ReceiverLinkEndpoint.RejectSettlement(dispositionContext, "com.microsoft:entity-disabled", ex.Message);
         }
         catch (MessageLockLostException ex)
         {

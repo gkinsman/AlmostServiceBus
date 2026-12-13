@@ -106,11 +106,24 @@ public class ManagementLinkEndpoint : IRequestProcessor
                     SendReply(requestContext, RuleManagementHandler.EnumerateRules(FindScopedSubscription(requestContext), RequestBody(requestContext)));
                     break;
 
+                case "com.microsoft:get-message-sessions":
+                {
+                    var ns = ResolveNamespace(requestContext);
+                    var queue = ResolveScopedQueue(requestContext, ns);
+                    SendReply(requestContext, MessageSessionsHandler.GetMessageSessions(
+                        queue, requestContext.Message.Body, ScheduledSessionIds(ns, queue)));
+                    break;
+                }
+
                 default:
                     // TODO(#192 follow-up): an unknown operation should fail rather than reply OK.
                     ReplyOk(requestContext);
                     break;
             }
+        }
+        catch (EntityDisabledException ex)
+        {
+            SendErrorResponse(requestContext, 400, ex.Message, "com.microsoft:entity-disabled");
         }
         catch (Exception ex)
         {
@@ -125,6 +138,17 @@ public class ManagementLinkEndpoint : IRequestProcessor
                 Log.LogDebug(replyError, "MGMT could not send the error reply for operation={Operation}", operation);
             }
         }
+    }
+
+    /// <summary>Session ids of the messages scheduled on the scoped queue, which count as its sessions' messages.</summary>
+    private IEnumerable<string> ScheduledSessionIds(NamespaceContext ns, QueueEntity? queue)
+    {
+        if (_scheduledProcessor is null || queue is null)
+            return [];
+        var owner = queue.DeadLetterParent ?? queue;
+        return _scheduledProcessor.GetScheduledForEntity(ns.Name, owner.Name, 0)
+            .Select(m => m.SessionId)
+            .OfType<string>();
     }
 
     private void HandleScheduleMessage(RequestContext requestContext)
@@ -218,14 +242,16 @@ public class ManagementLinkEndpoint : IRequestProcessor
                         long seqNo;
                         try
                         {
+                            ThrowIfSendDisabled(scheduleContext, address);
                             seqNo = _scheduledProcessor.Schedule(address, brokered, scheduleContext);
                         }
-                        catch (SessionRequiredException ex)
+                        catch (Exception ex) when (ex is SessionRequiredException or EntityDisabledException)
                         {
                             // The request fails as a whole, so undo the messages already scheduled from it.
                             foreach (var scheduled in sequenceNumbers)
                                 _scheduledProcessor.CancelScheduled(scheduled, scheduleContext);
-                            SendErrorResponse(requestContext, 400, ex.Message, "amqp:not-allowed");
+                            SendErrorResponse(requestContext, 400, ex.Message,
+                                ex is EntityDisabledException ? "com.microsoft:entity-disabled" : "amqp:not-allowed");
                             return;
                         }
                         sequenceNumbers.Add(seqNo);
@@ -257,6 +283,25 @@ public class ManagementLinkEndpoint : IRequestProcessor
         AmqpIdentifiers.CompleteRequest(requestContext, response);
     }
 
+    /// <summary>Renews the lock if this entity holds it; refused while the entity does not allow receives.</summary>
+    private static DateTimeOffset? RenewIn(QueueEntity queue, string lockToken)
+    {
+        var expiry = queue.RenewLock(lockToken);
+        if (expiry.HasValue)
+            queue.ThrowIfReceiveDisabled();
+        return expiry;
+    }
+
+    /// <summary>Scheduling counts as a send: refused while the target queue or topic does not allow sends.</summary>
+    private static void ThrowIfSendDisabled(NamespaceContext ns, string address)
+    {
+        var (queue, topic) = ns.ResolveSendTarget(address);
+        if (queue?.IsSendDisabled == true)
+            throw new EntityDisabledException($"Messaging entity '{ns.Name}:Queue:{queue.Name}' is currently disabled.");
+        if (topic?.IsSendDisabled == true)
+            throw new EntityDisabledException($"Messaging entity '{ns.Name}:Topic:{topic.Name}' is currently disabled.");
+    }
+
     private void HandleRenewLock(RequestContext requestContext)
     {
         var expirations = new List<DateTime>();
@@ -277,11 +322,11 @@ public class ManagementLinkEndpoint : IRequestProcessor
                 // Scan all queues in the namespace for the lock token
                 foreach (var queue in _context.GetQueues())
                 {
-                    newExpiry = queue.RenewLock(lockToken);
+                    newExpiry = RenewIn(queue, lockToken);
                     if (newExpiry.HasValue) break;
 
                     // Also check the queue's DLQ
-                    newExpiry = queue.DeadLetterQueue.RenewLock(lockToken);
+                    newExpiry = RenewIn(queue.DeadLetterQueue, lockToken);
                     if (newExpiry.HasValue) break;
                 }
 
@@ -292,7 +337,7 @@ public class ManagementLinkEndpoint : IRequestProcessor
                     {
                         foreach (var sub in topic.GetSubscriptions())
                         {
-                            newExpiry = sub.Queue.RenewLock(lockToken);
+                            newExpiry = RenewIn(sub.Queue, lockToken);
                             if (newExpiry.HasValue) break;
                         }
                         if (newExpiry.HasValue) break;
@@ -555,6 +600,9 @@ public class ManagementLinkEndpoint : IRequestProcessor
             return;
         }
 
+        // Browsing works whatever the entity's status (real Service Bus answers peek-message on a Disabled queue);
+        // clients that attach a receive link before peeking (Python) are refused at the attach.
+
         long fromSeq = 0;
         int messageCount = 1;
         string? sessionFilter = null;
@@ -648,6 +696,8 @@ public class ManagementLinkEndpoint : IRequestProcessor
             return;
         }
 
+        queue.ThrowIfReceiveDisabled();
+
         long[] sequenceNumbers = [];
         if (requestContext.Message.Body is Map body
             && TryGetMapValue(body, "sequence-numbers", out var seqObj))
@@ -722,6 +772,8 @@ public class ManagementLinkEndpoint : IRequestProcessor
             SendErrorResponse(requestContext, 404, "Entity not found");
             return;
         }
+
+        queue.ThrowIfReceiveDisabled();
 
         Guid[] lockTokens = [];
         string dispositionStatus = "completed";

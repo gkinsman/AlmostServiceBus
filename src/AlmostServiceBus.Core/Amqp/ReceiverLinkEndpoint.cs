@@ -176,10 +176,16 @@ public class ReceiverLinkEndpoint : LinkEndpoint
 
         try
         {
+            _queue.ThrowIfReceiveDisabled();
             if (lockToken is not null && dispositionContext.DeliveryState is not null)
                 SettleMessage(lockToken, dispositionContext.DeliveryState);
 
             SettleWithClientOutcome(dispositionContext);
+        }
+        catch (EntityDisabledException ex)
+        {
+            // Real Service Bus refuses settlement while the entity does not allow receives.
+            ReceiverLinkEndpoint.RejectSettlement(dispositionContext, "com.microsoft:entity-disabled", ex.Message);
         }
         catch (MessageLockLostException ex)
         {
@@ -189,6 +195,22 @@ public class ReceiverLinkEndpoint : LinkEndpoint
         catch (Exception ex)
         {
             Log.LogWarning(ex, "OnDisposition failed for queue '{Queue}', lock={LockToken}", _queue.Name, lockToken);
+        }
+    }
+
+    /// <summary>Answers a client settlement with a Rejected outcome carrying an error, which the SDKs raise as a refused settlement.</summary>
+    internal static void RejectSettlement(DispositionContext dispositionContext, string condition, string description)
+    {
+        try
+        {
+            dispositionContext.Link.DisposeMessage(dispositionContext.Message, new Rejected
+            {
+                Error = new Error(new Symbol(condition)) { Description = description }
+            }, true);
+        }
+        catch (Exception ex)
+        {
+            Log.LogDebug(ex, "Failed to send {Condition} rejection", condition);
         }
     }
 

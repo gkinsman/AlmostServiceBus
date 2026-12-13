@@ -47,6 +47,7 @@ public sealed class TopicEntity
 
     private void Wire(SubscriptionEntity sub)
     {
+        sub.Queue.Topic = this;
         if (_eventBus is not null)
             sub.Queue.SetEventBus(_eventBus, _namespaceName ?? "", $"{Name}/subscriptions/{sub.Name}");
         if (_namespace is not null)
@@ -78,6 +79,27 @@ public sealed class TopicEntity
     public TimeSpan DuplicateDetectionHistoryTimeWindow { get; set; } = TimeSpan.FromMinutes(10);
 
     public string? UserMetadata { get; set; }
+
+    private volatile EntityStatus _status;
+
+    /// <summary>
+    /// <c>Disabled</c> and <c>SendDisabled</c> refuse publishes; <c>Disabled</c> also refuses every subscription's
+    /// receivers. <c>ReceiveDisabled</c> is not a valid topic status (Azure refuses to set it).
+    /// </summary>
+    public EntityStatus Status
+    {
+        get => _status;
+        set
+        {
+            if (_status == value)
+                return;
+            _status = value;
+            foreach (var sub in _subscriptions.Values)
+                sub.Queue.NotifyStatusChanged();
+        }
+    }
+
+    public bool IsSendDisabled => _status.BlocksSend();
 
     // --- Subscription management ---
 

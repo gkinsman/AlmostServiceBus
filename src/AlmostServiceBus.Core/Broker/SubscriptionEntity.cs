@@ -88,6 +88,21 @@ public sealed class SubscriptionEntity
 
     public string? UserMetadata { get; set; }
 
+    /// <summary>
+    /// The subscription's own status. <c>Disabled</c> and <c>ReceiveDisabled</c> refuse receivers but, as on
+    /// real Service Bus, the subscription still takes its copy of every publish. <c>SendDisabled</c> is not a
+    /// valid subscription status (Azure refuses to set it).
+    /// </summary>
+    public EntityStatus Status
+    {
+        get => Queue.Status;
+        set => Queue.Status = value;
+    }
+
+    /// <summary>The status Azure reports for the subscription: <c>Disabled</c> while its topic is, else its own.</summary>
+    public EntityStatus ReportedStatus =>
+        Queue.Topic?.Status == EntityStatus.Disabled ? EntityStatus.Disabled : Status;
+
     // --- Rule management ---
 
     /// <exception cref="SqlSyntaxException">The rule's SQL filter or action is invalid, as Azure would reject it.</exception>

@@ -153,6 +153,14 @@ public sealed class NamespaceContext
         if (queue is null && topic is null)
             return $"The transfer destination entity does not exist. Transfer Destination Entity Details:- Name: {target}";
 
+        // A target that refuses sends refuses forwarded messages too; a ReceiveDisabled one still takes them.
+        var targetStatus = queue?.Status ?? topic!.Status;
+        if (targetStatus.BlocksSend())
+            return $"BR0012Messaging entity '{Name}:{(queue is not null ? $"Queue:{queue.Name}" : $"Topic:{topic!.Name}")}' is currently disabled" +
+                   (targetStatus == EntityStatus.SendDisabled
+                       ? " for Send operations."
+                       : ". For more information please see https://aka.ms/ServiceBusExceptions .");
+
         if (message.ForwardHopCount >= MaxForwardHops)
             return "Maximum transfer hop count is exceeded.";
 
