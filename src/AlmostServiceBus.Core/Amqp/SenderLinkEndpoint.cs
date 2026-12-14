@@ -78,7 +78,7 @@ public class SenderLinkEndpoint : LinkEndpoint
             {
                 // The entity was disabled after this link attached (an attach is refused outright).
                 Log.LogDebug("RECV rejected on '{Address}': {Reason}", _address, disabled);
-                BrokerTelemetry.SetError(activity, "MessagingEntityDisabled", disabled);
+                BrokerTelemetry.SetError(activity, typeof(EntityDisabledException).FullName!, disabled);
                 Reject(messageContext, "com.microsoft:entity-disabled", disabled);
                 return;
             }

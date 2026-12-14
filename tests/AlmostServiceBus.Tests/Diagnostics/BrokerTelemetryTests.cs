@@ -102,8 +102,22 @@ public class BrokerTelemetryTests : IDisposable
 
         var span = Assert.Single(_capture.SpansIn(_namespace));
         Assert.Equal(ActivityStatusCode.Error, span.Status);
-        Assert.Equal(nameof(MessageLockLostException), span.GetTagItem(Tags.ErrorType));
+        Assert.Equal(typeof(MessageLockLostException).FullName, span.GetTagItem(Tags.ErrorType));
         Assert.Empty(_capture.MeasurementsOf(Metrics.MessagesCompleted, _namespace));
+    }
+
+    [Fact]
+    public void DeadLetter_WithAnUnknownLockToken_FailsTheSpan()
+    {
+        var queue = _ns.CreateQueue("unknown-token");
+
+        Assert.Throws<MessageLockLostException>(() => queue.DeadLetter(Guid.NewGuid().ToString(), "reason", null));
+
+        var span = Assert.Single(_capture.SpansIn(_namespace));
+        Assert.Equal(ActivityStatusCode.Error, span.Status);
+        Assert.Equal("dead_letter", span.GetTagItem(Tags.DispositionStatus));
+        Assert.Equal(typeof(MessageLockLostException).FullName, span.GetTagItem(Tags.ErrorType));
+        Assert.Empty(_capture.MeasurementsOf(Metrics.MessagesDeadLettered, _namespace));
     }
 
     [Fact]

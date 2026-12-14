@@ -66,9 +66,11 @@ Names follow the OpenTelemetry messaging conventions: `{operation} {destination}
 | `create_or_update_entity` / `get_entity` / `delete_entity {path}` | Server | An HTTP management (Atom) request | The ASP.NET Core request span, if one is recorded |
 | `declare` / `commit` / `rollback transaction` | Server | AMQP transaction coordinator requests. A commit applies the buffered sends and settlements inside its span | |
 
-A failed operation sets the span status to `Error` with `error.type`: a lost lock on settle, a
-send to a session queue without a session id, an error reply on `$management`, a 4xx/5xx on HTTP
-management, a transaction that rolled back on commit. A message dead-lettered by the broker
+A failed operation sets the span status to `Error` with `error.type`: a settle against an
+expired or unknown lock (`MessageLockLostException`, or `SessionLockLostException` on a session
+queue), a send to a disabled entity (`EntityDisabledException`), a send to a session queue
+without a session id, an error reply on `$management`, a 4xx/5xx on HTTP management, a
+transaction that rolled back on commit. A message dead-lettered by the broker
 (past `MaxDeliveryCount`, on expiry, refused on arrival) adds a `dead_lettered` event to the
 span that caused it.
 

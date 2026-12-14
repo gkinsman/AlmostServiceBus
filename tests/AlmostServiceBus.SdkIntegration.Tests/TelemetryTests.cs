@@ -149,6 +149,24 @@ public class TelemetryTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task SendToAnEntityDisabledAfterAttach_FailsTheSendSpan()
+    {
+        var queue = _fixture.GetNamespaceContext().CreateQueue("disabled");
+        var sender = _client.CreateSender("disabled");
+        await sender.SendMessageAsync(new ServiceBusMessage("attach"));
+        queue.Status = AlmostServiceBus.Core.Broker.EntityStatus.SendDisabled;
+
+        var error = await Assert.ThrowsAsync<ServiceBusException>(() => sender.SendMessageAsync(new ServiceBusMessage("refused")));
+        Assert.Equal(ServiceBusFailureReason.MessagingEntityDisabled, error.Reason);
+
+        await TelemetryCapture.WaitUntilAsync(() =>
+            _capture.SpansIn(Namespace).Any(s => s.DisplayName == "send disabled" && s.Status == ActivityStatusCode.Error));
+        var refused = _capture.SpansIn(Namespace).Single(s => s.DisplayName == "send disabled" && s.Status == ActivityStatusCode.Error);
+        Assert.Equal(typeof(AlmostServiceBus.Core.Broker.EntityDisabledException).FullName, refused.GetTagItem(Tags.ErrorType));
+        Assert.Equal(1, _capture.MeasurementsOf(Metrics.MessagesSent, Namespace).Sum(m => m.Value));
+    }
+
+    [Fact]
     public async Task TransactionCommit_RecordsDeclareAndCommitSpans()
     {
         _fixture.GetNamespaceContext().CreateQueue("txn");
