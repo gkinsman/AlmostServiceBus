@@ -6,9 +6,7 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
-Lock deadlines now behave as on a real namespace. New conformance tests check
-each rule below against both the emulator and real Azure Service Bus, which
-is the reference. Some of these surface errors that the emulator used to hide.
+## [0.10.0] - 2026-12-14
 
 ### Added
 - **OpenTelemetry.** The broker emits traces and metrics through an
@@ -25,7 +23,7 @@ is the reference. Some of these surface errors that the emulator used to hide.
   report queue depth per entity. Under Aspire the emulator exports to the
   dashboard with nothing to configure. The Host exports over OTLP when
   `OTEL_EXPORTER_OTLP_ENDPOINT` or the new `--OtlpEndpoint` is set.
-  See [docs/opentelemetry.md](docs/opentelemetry.md).
+  See [docs/opentelemetry.md](docs/opentelemetry.md). (#251)
 - **Metrics page in the dashboard.** A *Metrics* entry beside the namespace
   selector (`#/metrics`) charts the last five minutes across all namespaces:
   messages sent, delivered, completed, abandoned and dead-lettered per second;
@@ -42,7 +40,7 @@ is the reference. Some of these surface errors that the emulator used to hide.
   `GET /api/dashboard/metrics` (with `?since=` for only the newer samples and
   `?namespace=` for one namespace's history), which takes its numbers from
   the broker's own `Meter` in-process; `GET /api/dashboard/diagnostics` now
-  includes the current figures under `broker`.
+  includes the current figures under `broker`. (#251)
 - **AMQP over WebSockets.** Clients using the WebSocket transport
   (`ServiceBusTransportType.AmqpWebSockets` in .NET) now connect. With
   `UseDevelopmentEmulator=true` the SDKs dial
@@ -53,7 +51,7 @@ is the reference. Some of these surface errors that the emulator used to hide.
   connection string's `Endpoint`, or WebSocket clients dial port 80. The .NET
   SDK works as is. Python needs `custom_endpoint_address`, and Node.js needs a
   WebSocket constructor that dials `ws://` (see the README). The Java SDK
-  always uses TLS for WebSockets, so it can't connect this way.
+  always uses TLS for WebSockets, so it can't connect this way. (#248)
 - **Entity status.** Queues, topics and subscriptions take a `Status` of
   `Active`, `Disabled`, `SendDisabled` or `ReceiveDisabled`, set through
   `ServiceBusAdministrationClient` (the Atom XML `Status` element) or the
@@ -69,7 +67,7 @@ is the reference. Some of these surface errors that the emulator used to hide.
   takes its copy of every publish, and peeking over `$management` works in
   any status. Auto-forwarding into a `Disabled` or `SendDisabled` target
   dead-letters the message on the source. Azure refuses `ReceiveDisabled` on
-  a topic and `SendDisabled` on a subscription, and so does the emulator.
+  a topic and `SendDisabled` on a subscription, and so does the emulator. (#252)
 - **Session listing.** The `$management` operation
   `com.microsoft:get-message-sessions`, behind .NET's
   `ServiceBusClient.GetMessageSessionsAsync`, Node's `listMessageSessions`,
@@ -78,58 +76,69 @@ is the reference. Some of these surface errors that the emulator used to hide.
   with any message (available, locked, deferred or scheduled), in the order a
   real namespace does, and with a "state updated after" time only the
   sessions whose state was set since. Paging, the 204 end-of-list reply and
-  the error replies match Azure's.
+  the error replies match Azure's. (#252)
 
 ### Changed
+Lock deadlines now follow a real namespace, checked by new conformance tests
+that run against both the emulator and Azure Service Bus. Like 0.7.0 and
+0.9.0, this can surface errors that used to be hidden.
+
 - **Settling a message whose lock has run out fails at once.** Complete,
   dead-letter and defer refuse an expired lock with `MessageLockLost`, on the
   receive link and through `$management`, even before the lock sweep has
   reclaimed the message, and the message goes straight back to the queue.
   Previously only a link complete checked the deadline. An abandon is still
-  accepted after expiry, as Azure accepts it.
+  accepted after expiry, as Azure accepts it. (#250)
 - **Unknown or already-settled lock tokens fail with `MessageLockLost`.**
   Completing, dead-lettering or deferring a lock token the queue doesn't hold
   (settled twice, or already settled through `$management`) used to succeed
-  silently.
+  silently. (#250)
 - **A session receiver whose session lock runs out is detached** with
   `com.microsoft:session-lock-lost`. The .NET SDK then treats the receiver as
   closed, and receive, settle and renew throw `ObjectDisposedException`. A
   settle through `$management` gets `SessionLockLost`, abandon included.
-  Previously the receiver kept working on a lock it no longer held.
+  Previously the receiver kept working on a lock it no longer held. (#250)
 - **Transactions check the lock when the settle arrives, not at commit.** A
   transactional settle against an expired lock fails with `MessageLockLost`,
   and the transaction's commit then fails too. A settle accepted while the lock
   held now commits even if the lock runs out before the commit; it used to be
-  rolled back.
+  rolled back. (#250)
+- **Dependency updates.** Test only: the NServiceBus transport submodule
+  (#253). No behaviour changes.
 
 ### Fixed
+- **Running tests on Windows no longer asks for admin rights.** The internal
+  AMQP listener bound every network interface (AMQPNetLite treats the host
+  name `localhost` as "listen everywhere"), so Windows Firewall raised a
+  UAC prompt each time a newly built test binary or Host started. It now
+  binds loopback outside a container. (#249)
 - **No more 2-second connect delay on Windows.** When the public port (and
   5300) is bound to loopback, the emulator now listens on `::1` as well as
   `127.0.0.1`, as the dashboard and HTTPS admin listeners already did. Before,
   every client connecting to `localhost` first tried `::1` and waited about
   2 seconds for Windows to refuse. The Python SDK's WebSocket transport, which
-  gives the connect 1 second, could not reach `localhost` at all.
+  gives the connect 1 second, could not reach `localhost` at all. (#248)
 - **Renewing a lock always moves `LockedUntil` forward.** Message and session
   locks renewed within the same millisecond used to report the same expiry.
-  Expiries now carry the millisecond precision clients see.
+  Expiries now carry the millisecond precision clients see. (#250)
 - **`$management` settles get a reply when the lock is lost.** An
   `update-disposition` against a lost lock threw inside the handler and never
   answered, so the client waited out its whole timeout. It now answers 410
   with `message-lock-lost` (`session-lock-lost` on a session queue). Any other
-  failure in a management operation now gets a 500 reply instead of silence.
+  failure in a management operation now gets a 500 reply instead of silence. (#250)
 - **Deferred messages fetched by sequence number can be settled.** The reply
   lacked the lock token, so the .NET SDK treated the message as peeked and
   refused to settle it. Completing a deferred message now also removes it, and
   abandoning it or letting its lock expire leaves it deferred instead of
-  returning it to the active queue.
+  returning it to the active queue. (#250)
 - **A session's messages keep their order after a lost lock.** A message
   reclaimed from an expired or closed session receiver went back after a
-  one-second delay, so the session's next message could be delivered first.
+  one-second delay, so the session's next message could be delivered first. (#250)
 - **A receiver closing after its session lock expired no longer releases the
-  lock that another receiver has since taken.**
+  lock that another receiver has since taken.** (#250)
 - **Accepting a named session that has no messages yet succeeds at once.** It
   used to wait for a message and time out, so a client could not set state on
-  a new session; real Service Bus locks the empty session straight away.
+  a new session; real Service Bus locks the empty session straight away. (#252)
 
 ## [0.9.0] - 2026-12-12
 
