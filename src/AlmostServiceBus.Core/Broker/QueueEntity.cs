@@ -1,8 +1,10 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
 using AlmostServiceBus.Core.Amqp;
+using AlmostServiceBus.Core.Diagnostics;
 using Microsoft.Extensions.Logging;
 
 namespace AlmostServiceBus.Core.Broker;
@@ -61,6 +63,8 @@ public sealed class QueueEntity : IDisposable
     private MessageEventBus? _eventBus;
     private string? _namespaceName;
     private string? _entityName;
+    private string? _telemetryTopic;
+    private string? _telemetrySubscription;
     private Timer? _lockExpiryTimer;
 
     public QueueEntity(string name, bool isDeadLetterQueue = false)
@@ -276,6 +280,27 @@ public sealed class QueueEntity : IDisposable
         _entityName = entityName;
     }
 
+    /// <summary>Makes a subscription's queue report its topic and subscription in telemetry.</summary>
+    internal void SetTelemetryIdentity(string topicName, string subscriptionName)
+    {
+        _telemetryTopic = topicName;
+        _telemetrySubscription = subscriptionName;
+    }
+
+    /// <summary>
+    /// How this queue names itself in spans and metrics. A dead-letter queue has no namespace of
+    /// its own, so it reports its parent's.
+    /// </summary>
+    internal TelemetryEntity TelemetryEntity =>
+        new((_namespace ?? _deadLetterParent?._namespace)?.Name ?? _namespaceName ?? _deadLetterParent?._namespaceName,
+            _telemetryTopic ?? Name, _telemetrySubscription);
+
+    /// <summary>Messages deferred on this queue and not yet received by sequence number.</summary>
+    internal int DeferredMessageCount => _deferredBySequence.Count;
+
+    /// <summary>The dead-letter queue if it has been created; unlike <see cref="DeadLetterQueue"/>, never creates it.</summary>
+    internal QueueEntity? ExistingDeadLetterQueue => _isDeadLetterQueue ? null : _deadLetterQueue;
+
     /// <summary>
     /// The dead-letter queue for this entity. Created lazily.
     /// If this instance is already a dead-letter queue, returns itself.
@@ -407,6 +432,7 @@ public sealed class QueueEntity : IDisposable
             MessageEventType.DeadLettered, _namespaceName ?? "", _entityName ?? "",
             message.MessageId, message.SequenceNumber, message.ContentType,
             null, null, DateTimeOffset.UtcNow));
+        RecordDeadLettered(message, DeadLetterCause.OnArrival);
 
         DeadLetterQueue.Enqueue(message);
     }
@@ -548,12 +574,13 @@ public sealed class QueueEntity : IDisposable
 
         if (DeadLetteringOnMessageExpiration)
         {
-            MoveToDeadLetterQueue(lockToken, message, ExpiredDeadLetterReason, ExpiredDeadLetterDescription);
+            MoveToDeadLetterQueue(lockToken, message, ExpiredDeadLetterReason, ExpiredDeadLetterDescription, DeadLetterCause.Expired);
             return;
         }
 
         RecordSettled(lockToken, message, MessageState.Expired);
         Interlocked.Increment(ref _expiredCount);
+        BrokerTelemetry.Count(BrokerTelemetry.MessagesExpired, TelemetryEntity);
         _eventBus?.Publish(new MessageEvent(
             MessageEventType.Expired, _namespaceName ?? "", _entityName ?? "",
             message.MessageId, message.SequenceNumber, message.ContentType,
@@ -712,19 +739,32 @@ public sealed class QueueEntity : IDisposable
     /// since the message is going back to the queue either way, so it returns null instead.
     /// Not on a session queue, though: there a lost session lock refuses every settlement.
     /// </summary>
-    private BrokeredMessage? TakeForSettlement(string lockToken, bool lenient = false)
+    /// <param name="disposition">The settlement, for the span of a refused one.</param>
+    private BrokeredMessage? TakeForSettlement(string disposition, string lockToken, bool lenient = false)
     {
         lenient &= !RequiresSession;
         if (!_pending.TryRemove(lockToken, out var message))
-            return lenient ? null : throw LockLost(lockToken);
+            return lenient ? null : throw Refused(disposition, lockToken, null);
 
         if (!IsHeldForTransaction(lockToken) && IsLockExpired(message))
         {
             ReEnqueueExpired(lockToken, message);
-            return lenient ? null : throw LockLost(lockToken);
+            return lenient ? null : throw Refused(disposition, lockToken, message);
         }
 
         return message;
+    }
+
+    /// <summary>
+    /// A refused settlement still gets its settle span, failed with the lock-lost error the
+    /// client receives (and parented on the message's trace when the message is known).
+    /// </summary>
+    private MessageLockLostException Refused(string disposition, string lockToken, BrokeredMessage? message)
+    {
+        var error = LockLost(lockToken);
+        using var activity = StartSettleActivity(disposition, message);
+        BrokerTelemetry.SetError(activity, error);
+        return error;
     }
 
     /// <summary>
@@ -744,11 +784,13 @@ public sealed class QueueEntity : IDisposable
     /// </summary>
     public void Complete(string lockToken)
     {
-        var message = TakeForSettlement(lockToken)!;
+        var message = TakeForSettlement("complete", lockToken)!;
         LeaveDeferred(message);
+        using var activity = StartSettleActivity("complete", message);
 
         RecordSettled(lockToken, message, MessageState.Consumed);
         Interlocked.Increment(ref _consumedCount);
+        BrokerTelemetry.Count(BrokerTelemetry.MessagesCompleted, TelemetryEntity);
 
         _eventBus?.Publish(new MessageEvent(
             MessageEventType.Completed, _namespaceName ?? "", _entityName ?? "",
@@ -769,8 +811,10 @@ public sealed class QueueEntity : IDisposable
     /// </summary>
     public void Abandon(string lockToken, IDictionary<string, object>? propertiesToModify)
     {
-        if (TakeForSettlement(lockToken, lenient: true) is not { } message)
+        if (TakeForSettlement("abandon", lockToken, lenient: true) is not { } message)
             return;
+
+        using var activity = StartSettleActivity("abandon", message);
 
         if (propertiesToModify is not null)
         {
@@ -782,6 +826,7 @@ public sealed class QueueEntity : IDisposable
             MessageEventType.Abandoned, _namespaceName ?? "", _entityName ?? "",
             message.MessageId, message.SequenceNumber, message.ContentType,
             null, null, DateTimeOffset.UtcNow));
+        BrokerTelemetry.Count(BrokerTelemetry.MessagesAbandoned, TelemetryEntity);
 
         // An abandoned deferred message stays deferred, fetchable by sequence number.
         if (message.State == MessageState.Deferred)
@@ -790,7 +835,7 @@ public sealed class QueueEntity : IDisposable
         if (message.DeliveryCount >= MaxDeliveryCount)
         {
             MoveToDeadLetterQueue(lockToken, message, "MaxDeliveryCountExceeded",
-                $"Message could not be consumed after {MaxDeliveryCount} delivery attempts.");
+                $"Message could not be consumed after {MaxDeliveryCount} delivery attempts.", DeadLetterCause.MaxDeliveryCount);
         }
         else
         {
@@ -821,9 +866,10 @@ public sealed class QueueEntity : IDisposable
     /// </remarks>
     public void Release(string lockToken)
     {
-        if (TakeForSettlement(lockToken, lenient: true) is not { } message)
+        if (TakeForSettlement("release", lockToken, lenient: true) is not { } message)
             return;
 
+        using var activity = StartSettleActivity("release", message);
         message.DecrementDeliveryCount();
         if (message.State == MessageState.Deferred)
             return;
@@ -832,6 +878,7 @@ public sealed class QueueEntity : IDisposable
             MessageEventType.Abandoned, _namespaceName ?? "", _entityName ?? "",
             message.MessageId, message.SequenceNumber, message.ContentType,
             null, null, DateTimeOffset.UtcNow));
+        BrokerTelemetry.Count(BrokerTelemetry.MessagesReleased, TelemetryEntity);
 
         _allMessages.TryRemove(lockToken, out _);
         // Fresh lock token for a distinct delivery tag, as in Abandon.
@@ -851,7 +898,7 @@ public sealed class QueueEntity : IDisposable
     /// </summary>
     public void DeadLetter(string lockToken, string? reason, string? description, IDictionary<string, object>? propertiesToModify)
     {
-        var message = TakeForSettlement(lockToken)!;
+        var message = TakeForSettlement("dead_letter", lockToken)!;
         LeaveDeferred(message);
 
         if (propertiesToModify is not null)
@@ -870,7 +917,10 @@ public sealed class QueueEntity : IDisposable
             }
         }
 
-        MoveToDeadLetterQueue(lockToken, message, reason, description);
+        using var activity = StartSettleActivity("dead_letter", message);
+        if (reason is not null)
+            activity?.SetTag(AlmostServiceBusDiagnostics.Tags.DeadLetterReason, reason);
+        MoveToDeadLetterQueue(lockToken, message, reason, description, DeadLetterCause.Client);
     }
 
     /// <summary>
@@ -928,7 +978,7 @@ public sealed class QueueEntity : IDisposable
     /// <see cref="MessageState.Active"/> — in the dead-letter queue, or in
     /// <see cref="ForwardDeadLetteredMessagesTo"/> when that is set and can take it.
     /// </summary>
-    private void MoveToDeadLetterQueue(string lockToken, BrokeredMessage message, string? reason, string? description)
+    private void MoveToDeadLetterQueue(string lockToken, BrokeredMessage message, string? reason, string? description, string cause)
     {
         message.DeadLetterReason = reason;
         message.DeadLetterErrorDescription = description;
@@ -939,6 +989,7 @@ public sealed class QueueEntity : IDisposable
             MessageEventType.DeadLettered, _namespaceName ?? "", _entityName ?? "",
             message.MessageId, message.SequenceNumber, message.ContentType,
             null, null, DateTimeOffset.UtcNow));
+        RecordDeadLettered(message, cause);
 
         // Moving a message to the DLQ creates a new delivery in a different queue.
         // Reusing the old lock token can collide with an in-flight settlement for the
@@ -961,7 +1012,9 @@ public sealed class QueueEntity : IDisposable
     /// </summary>
     public void Defer(string lockToken, IDictionary<string, object>? propertiesToModify = null)
     {
-        var message = TakeForSettlement(lockToken)!;
+        var message = TakeForSettlement("defer", lockToken)!;
+
+        using var activity = StartSettleActivity("defer", message);
 
         if (propertiesToModify is not null)
         {
@@ -979,6 +1032,47 @@ public sealed class QueueEntity : IDisposable
             MessageEventType.Deferred, _namespaceName ?? "", _entityName ?? "",
             message.MessageId, message.SequenceNumber, message.ContentType,
             null, null, DateTimeOffset.UtcNow));
+        BrokerTelemetry.Count(BrokerTelemetry.MessagesDeferred, TelemetryEntity);
+    }
+
+    /// <summary>
+    /// Starts the span for settling <paramref name="message"/> with <paramref name="disposition"/>
+    /// (the semantic conventions' <c>messaging.servicebus.disposition_status</c> values, plus
+    /// <c>release</c>), parented on the client's trace context on the message.
+    /// </summary>
+    private Activity? StartSettleActivity(string disposition, BrokeredMessage? message)
+    {
+        var activity = BrokerTelemetry.StartMessageActivity(disposition, "settle", ActivityKind.Server, TelemetryEntity, message);
+        activity?.SetTag(AlmostServiceBusDiagnostics.Tags.DispositionStatus, disposition);
+        return activity;
+    }
+
+    /// <summary>
+    /// Records a message delivered to a receiver: the pumps call it once the transfer is sent,
+    /// <see cref="ReceiveDeferred"/> when it hands a deferred message out.
+    /// </summary>
+    internal void RecordDelivered() => BrokerTelemetry.Count(BrokerTelemetry.MessagesDelivered, TelemetryEntity);
+
+    private void RecordDeadLettered(BrokeredMessage message, string cause)
+    {
+        BrokerTelemetry.Count(BrokerTelemetry.MessagesDeadLettered, TelemetryEntity, AlmostServiceBusDiagnostics.Tags.DeadLetterCause, cause);
+        // Only on the broker's own running span (a settle or publish): never annotate a caller's.
+        if (BrokerTelemetry.CurrentBrokerSpan is not { } activity)
+            return;
+        activity.AddEvent(new ActivityEvent("dead_lettered", tags: new ActivityTagsCollection
+        {
+            [AlmostServiceBusDiagnostics.Tags.DeadLetterCause] = cause,
+            [AlmostServiceBusDiagnostics.Tags.DeadLetterReason] = message.DeadLetterReason,
+        }));
+    }
+
+    /// <summary>Values of <see cref="AlmostServiceBusDiagnostics.Tags.DeadLetterCause"/>.</summary>
+    private static class DeadLetterCause
+    {
+        public const string Client = "client";
+        public const string MaxDeliveryCount = "max_delivery_count";
+        public const string Expired = "expired";
+        public const string OnArrival = "on_arrival";
     }
 
     /// <summary>
@@ -1004,6 +1098,7 @@ public sealed class QueueEntity : IDisposable
         msg.LockToken = Guid.NewGuid().ToString();
         msg.LockedUntil = LockDeadline.Next(msg.LockedUntil, LockDuration);
         _pending[msg.LockToken] = msg;
+        RecordDelivered();
         return msg;
     }
 
@@ -1084,7 +1179,7 @@ public sealed class QueueEntity : IDisposable
         if (message.DeliveryCount >= MaxDeliveryCount)
         {
             MoveToDeadLetterQueue(oldLockToken, message, "MaxDeliveryCountExceeded",
-                $"Message could not be consumed after {MaxDeliveryCount} delivery attempts.");
+                $"Message could not be consumed after {MaxDeliveryCount} delivery attempts.", DeadLetterCause.MaxDeliveryCount);
         }
         else
         {

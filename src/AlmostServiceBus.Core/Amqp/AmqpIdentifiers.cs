@@ -32,8 +32,26 @@ internal static class AmqpIdentifiers
         if (requestContext.Message.Properties?.GetMessageId() is { } messageId)
             response.Properties.SetCorrelationId(messageId);
 
+        RecordStatus(response);
         requestContext.ResponseLink.SendMessage(response);
         requestContext.Message.Dispose();
+    }
+
+    // Puts the reply's status on the request's span (a $management operation), and fails the
+    // span when the status is an error.
+    private static void RecordStatus(Message response)
+    {
+        if (Diagnostics.BrokerTelemetry.CurrentBrokerSpan is not { } activity
+            || response.ApplicationProperties?["statusCode"] is not int statusCode)
+            return;
+
+        activity.SetTag("almostservicebus.management.status_code", statusCode);
+        if (statusCode >= 400)
+        {
+            Diagnostics.BrokerTelemetry.SetError(activity,
+                response.ApplicationProperties["errorCondition"]?.ToString() ?? statusCode.ToString(),
+                response.ApplicationProperties["statusDescription"] as string);
+        }
     }
 
     /// <summary>

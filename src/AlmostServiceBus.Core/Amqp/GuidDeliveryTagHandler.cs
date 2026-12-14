@@ -3,6 +3,7 @@ using Amqp;
 using Amqp.Framing;
 using Amqp.Handler;
 using Amqp.Types;
+using AlmostServiceBus.Core.Diagnostics;
 using Microsoft.Extensions.Logging;
 using EventId = Amqp.Handler.EventId;
 
@@ -23,6 +24,8 @@ namespace AlmostServiceBus.Core.Amqp;
 ///    connections when clients send Detach for links whose Attach hasn't been
 ///    completed yet (e.g. session receivers waiting for a session to become available),
 ///    or during connection resets where links are locally closed in incomplete states.
+/// 5. Counts open connections and attached links for the emulator's metrics
+///    (<see cref="BrokerTelemetry.ActiveConnections"/>, <see cref="BrokerTelemetry.ActiveLinks"/>).
 ///
 /// Uses reflection because AMQPNetLite's Delivery class and Link.state are internal.
 /// </summary>
@@ -67,7 +70,9 @@ public class GuidDeliveryTagHandler : IHandler
         id == EventId.LinkLocalOpen ||
         id == EventId.ConnectionRemoteClose ||
         id == EventId.LinkRemoteClose ||
-        id == EventId.LinkLocalClose;
+        id == EventId.LinkLocalClose ||
+        id == EventId.ConnectionRemoteOpen ||
+        id == EventId.LinkRemoteOpen;
 
     public void Handle(Event protocolEvent)
     {
@@ -76,6 +81,18 @@ public class GuidDeliveryTagHandler : IHandler
             protocolEvent.Id == EventId.LinkLocalOpen)
         {
             EmitTrailingFields(protocolEvent.Context);
+            return;
+        }
+
+        if (protocolEvent.Id == EventId.ConnectionRemoteOpen)
+        {
+            TrackConnection(protocolEvent.Connection);
+            return;
+        }
+
+        if (protocolEvent.Id == EventId.LinkRemoteOpen)
+        {
+            TrackLink(protocolEvent.Link, protocolEvent.Context as Attach);
             return;
         }
 
@@ -108,6 +125,37 @@ public class GuidDeliveryTagHandler : IHandler
         }
         catch { /* best effort — if this fails, delivery tag stays as 4-byte int */ }
     }
+
+    // Counted from the client's Open until the connection closes, however it closes: the closed
+    // callback also fires when the socket drops without a Close frame.
+    private static void TrackConnection(Connection? connection)
+    {
+        if (connection is null)
+            return;
+        BrokerTelemetry.ConnectionOpened();
+        connection.AddClosedCallback((_, _) => BrokerTelemetry.ConnectionClosed());
+    }
+
+    // Counted from the client's Attach until the link closes (a refused attach closes it at once).
+    // The Attach here is our own (the reply to the client's), so its role is the broker's: role=true
+    // means the broker receives, i.e. the client sends. The $cbs links carry the token that names
+    // the namespace, so they belong to none; every other link counts in the namespace its entities
+    // resolve in (root-key connections: "default").
+    private static void TrackLink(Link? link, Attach? attach)
+    {
+        if (link is null || attach is null)
+            return;
+        var role = attach.Role ? "sender" : "receiver";
+        var isCbs = IsCbsAddress((attach.Source as Source)?.Address) || IsCbsAddress((attach.Target as Target)?.Address);
+        var ns = link.Session?.Connection is { } connection && !isCbs
+            ? EmulatorContainer.ResolveNamespace(connection)
+            : null;
+        BrokerTelemetry.LinkAttached(role, ns);
+        link.AddClosedCallback((_, _) => BrokerTelemetry.LinkDetached(role, ns));
+    }
+
+    private static bool IsCbsAddress(string? address) =>
+        address is not null && address.TrimEnd('/').EndsWith("$cbs", StringComparison.OrdinalIgnoreCase);
 
     private static void HandleConnectionRemoteClose(Event protocolEvent)
     {

@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Routing;
 using AlmostServiceBus.Core.Broker;
 using AlmostServiceBus.Core.Broker.Sql;
+using AlmostServiceBus.Core.Diagnostics;
 using AlmostServiceBus.Core.Hosting;
 
 namespace AlmostServiceBus.Core.Management;
@@ -181,7 +182,7 @@ public static class ManagementApiEndpoints
                 return Results.Content(xml, AtomXmlContentType,
                     statusCode: isUpdate ? StatusCodes.Status200OK : StatusCodes.Status201Created);
             }
-        });
+        }).AddEndpointFilter((context, next) => TraceRequest(context, next, "create_or_update_entity", registry));
 
         app.MapGet("/{**path}", (HttpRequest request) =>
         {
@@ -278,7 +279,7 @@ public static class ManagementApiEndpoints
                 return Results.Content(AtomXmlWriter.WriteTopicEntry(topic2, baseUrl, ScheduledCountFor(ns)), AtomXmlContentType);
 
             return ManagementApiErrors.EntityNotFound(entityName);
-        });
+        }).AddEndpointFilter((context, next) => TraceRequest(context, next, "get_entity", registry));
 
         app.MapDelete("/{**path}", (HttpRequest request) =>
         {
@@ -315,9 +316,39 @@ public static class ManagementApiEndpoints
                 return Results.Ok();
 
             return ManagementApiErrors.EntityNotFound(entityName);
-        });
+        }).AddEndpointFilter((context, next) => TraceRequest(context, next, "delete_entity", registry));
 
         return app;
+    }
+
+    /// <summary>
+    /// Runs a management request inside a span named <c>{operation} {entity path}</c>, failed when
+    /// the reply is an error status.
+    /// </summary>
+    private static async ValueTask<object?> TraceRequest(
+        EndpointFilterInvocationContext context, EndpointFilterDelegate next, string operation, NamespaceRegistry registry)
+    {
+        if (!BrokerTelemetry.Source.HasListeners())
+            return await next(context);
+
+        var request = context.HttpContext.Request;
+        var path = GetRoutePath(request);
+        using var activity = BrokerTelemetry.StartOperationActivity(
+            operation, null, path.Length > 0 ? path : "$namespace", ResolveNamespace(request, registry).Name);
+        try
+        {
+            var result = await next(context);
+            var statusCode = result is IStatusCodeHttpResult status ? status.StatusCode ?? StatusCodes.Status200OK : StatusCodes.Status200OK;
+            activity?.SetTag("http.response.status_code", statusCode);
+            if (statusCode >= 400)
+                BrokerTelemetry.SetError(activity, statusCode.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            return result;
+        }
+        catch (Exception ex)
+        {
+            BrokerTelemetry.SetError(activity, ex);
+            throw;
+        }
     }
 
     // ── Path parsing ─────────────────────────────────────────────────────────

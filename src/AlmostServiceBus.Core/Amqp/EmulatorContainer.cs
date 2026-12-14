@@ -7,6 +7,7 @@ using global::Amqp.Framing;
 using global::Amqp.Listener;
 using global::Amqp.Types;
 using AlmostServiceBus.Core.Broker;
+using AlmostServiceBus.Core.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace AlmostServiceBus.Core.Amqp;
@@ -679,7 +680,12 @@ public class EmulatorContainer : IContainer
             yield return namespaceKey;
     }
 
-    private static string ResolveNamespace(Connection connection)
+    /// <summary>
+    /// The namespace a connection works in: the CBS token's key name, else the Open frame's host
+    /// (a default-namespace alias such as localhost, 127.0.0.1 or host.docker.internal means
+    /// "default"), else "default". Matches <c>ServiceBusLinkProcessor</c>'s entity resolution.
+    /// </summary>
+    internal static string ResolveNamespace(Connection connection)
     {
         var keyName = CbsRequestProcessor.GetNamespaceForConnection(connection);
         if (!string.IsNullOrWhiteSpace(keyName))
@@ -692,10 +698,8 @@ public class EmulatorContainer : IContainer
             if (openProp?.GetValue(connection) is Open open && !string.IsNullOrEmpty(open.HostName))
             {
                 var host = open.HostName;
-                var namespaceName = host.Split('.', 2)[0];
-                if (!string.IsNullOrWhiteSpace(namespaceName)
-                    && !namespaceName.Equals("localhost", StringComparison.OrdinalIgnoreCase))
-                    return namespaceName;
+                if (!EmulatorNetwork.IsDefaultNamespaceHost(host))
+                    return host.Split('.')[0];
             }
         }
         catch

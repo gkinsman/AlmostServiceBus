@@ -38,6 +38,11 @@ AmqpLog.Factory = LoggerFactory.Create(b => b
     .SetMinimumLevel(mgmtBuilder.Configuration.GetValue("Logging:LogLevel:AlmostServiceBus.Amqp", LogLevel.Warning))
     .AddConsole());
 
+// OpenTelemetry: OTLP export of the broker's traces and metrics, when an endpoint is configured
+// (OTEL_EXPORTER_OTLP_ENDPOINT, set by Aspire, or --OtlpEndpoint). Registered on this host, but
+// the listeners are process-wide, so the AMQP broker is covered too.
+var otlpEndpoint = mgmtBuilder.AddEmulatorTelemetry();
+
 var publicPort = mgmtBuilder.Configuration.GetValue("Port", 5672);
 var dashboardPort = mgmtBuilder.Configuration.GetValue("DashboardPort", 15672);
 var publicHost = EmulatorNetwork.GetPublicHost();
@@ -235,6 +240,14 @@ if (dashboardPort > 0)
     Console.WriteLine();
 }
 
+// ── Telemetry ──
+if (otlpEndpoint is not null)
+{
+    Console.WriteLine($"  {bold}Telemetry{reset} {dim}— OpenTelemetry traces and metrics (OTLP){reset}");
+    Console.WriteLine($"  {green}●{reset} {otlpEndpoint}");
+    Console.WriteLine();
+}
+
 Console.WriteLine($"  {dim}press Ctrl+C to shut down{reset}");
 Console.WriteLine();
 
@@ -261,3 +274,4 @@ await Task.WhenAll(
     mgmtApp.StopAsync(timeout.Token),
     dashApp.StopAsync(timeout.Token)
 );
+EmulatorTelemetry.Flush(mgmtApp.Services, TimeSpan.FromSeconds(1));

@@ -1,9 +1,11 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using global::Amqp;
 using global::Amqp.Framing;
 using global::Amqp.Listener;
 using global::Amqp.Types;
 using AlmostServiceBus.Core.Broker;
+using AlmostServiceBus.Core.Diagnostics;
 using Microsoft.Extensions.Logging;
 
 namespace AlmostServiceBus.Core.Amqp;
@@ -52,6 +54,7 @@ public class ManagementLinkEndpoint : IRequestProcessor
     public void Process(RequestContext requestContext)
     {
         var operation = requestContext.Message.ApplicationProperties?["operation"]?.ToString();
+        using var activity = StartActivity(requestContext, operation);
         try
         {
             switch (operation)
@@ -123,11 +126,13 @@ public class ManagementLinkEndpoint : IRequestProcessor
         }
         catch (EntityDisabledException ex)
         {
+            BrokerTelemetry.SetError(activity, ex);
             SendErrorResponse(requestContext, 400, ex.Message, "com.microsoft:entity-disabled");
         }
         catch (Exception ex)
         {
             Log.LogError(ex, "MGMT exception handling operation={Operation}", operation);
+            BrokerTelemetry.SetError(activity, ex);
             // Answer rather than leave the client waiting out its whole operation timeout.
             try
             {
@@ -151,9 +156,35 @@ public class ManagementLinkEndpoint : IRequestProcessor
             .OfType<string>();
     }
 
+    /// <summary>
+    /// Starts the span for a $management request, named after the operation without its
+    /// <c>com.microsoft:</c> prefix (<c>renew_lock</c>, <c>peek_message</c>, ...) and the entity
+    /// the management link belongs to.
+    /// </summary>
+    private Activity? StartActivity(RequestContext requestContext, string? operation)
+    {
+        if (!BrokerTelemetry.Source.HasListeners())
+            return null;
+
+        var name = (operation ?? "unknown").Replace("com.microsoft:", "", StringComparison.Ordinal).Replace('-', '_');
+        return BrokerTelemetry.StartOperationActivity(
+            name, OperationType(name), _scopedAddress ?? "$management", ResolveNamespace(requestContext).Name);
+    }
+
+    // The semantic conventions' operation types, where one fits.
+    private static string? OperationType(string operation) => operation switch
+    {
+        "schedule_message" => "send",
+        "receive_by_sequence_number" => "receive",
+        "update_disposition" => "settle",
+        _ => null,
+    };
+
     private void HandleScheduleMessage(RequestContext requestContext)
     {
         var sequenceNumbers = new List<long>();
+        // Counted as sent once the whole request has succeeded: a failure cancels them all.
+        var scheduledTo = new List<TelemetryEntity>();
 
         if (_scheduledProcessor is not null && requestContext.Message.Body is Map scheduleBody)
         {
@@ -255,10 +286,14 @@ public class ManagementLinkEndpoint : IRequestProcessor
                             return;
                         }
                         sequenceNumbers.Add(seqNo);
+                        scheduledTo.Add(new TelemetryEntity(scheduleContext.Name, address));
                     }
                 }
             }
         }
+
+        foreach (var entity in scheduledTo)
+            BrokerTelemetry.Count(BrokerTelemetry.MessagesSent, entity);
 
         // Return the sequence numbers as the response.
         // AMQPNetLite's WriteArray has a bug where encoding an empty long[] produces

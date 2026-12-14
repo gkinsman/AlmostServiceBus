@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
+using AlmostServiceBus.Core.Diagnostics;
 
 namespace AlmostServiceBus.Core.Broker;
 
@@ -131,16 +133,28 @@ public sealed class TopicEntity
     /// </summary>
     public void Publish(BrokeredMessage message)
     {
-        if (IsDuplicate(message))
-            return;
+        // A child of the send (or forward) that brought the message here; the subscriptions'
+        // filters, actions and any dead-lettering run inside it.
+        using var activity = BrokerTelemetry.StartMessageActivity(
+            "publish", "send", ActivityKind.Internal, new TelemetryEntity(_namespace?.Name ?? _namespaceName, Name), message,
+            preferCurrent: true);
 
+        if (IsDuplicate(message))
+        {
+            activity?.SetTag(AlmostServiceBusDiagnostics.Tags.Duplicate, true);
+            return;
+        }
+
+        var subscriptions = 0;
         foreach (var subscription in _subscriptions.Values)
         {
             var copy = message.Clone();
             if (DefaultMessageTimeToLive < copy.EffectiveTimeToLive)
                 copy.EffectiveTimeToLive = DefaultMessageTimeToLive;
             subscription.DeliverMessage(copy);
+            subscriptions++;
         }
+        activity?.SetTag(AlmostServiceBusDiagnostics.Tags.FanOutSubscriptions, subscriptions);
     }
 
     private bool IsDuplicate(BrokeredMessage message) =>

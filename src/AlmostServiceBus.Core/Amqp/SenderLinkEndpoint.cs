@@ -1,8 +1,10 @@
+using System.Diagnostics;
 using global::Amqp;
 using global::Amqp.Framing;
 using global::Amqp.Listener;
 using global::Amqp.Types;
 using AlmostServiceBus.Core.Broker;
+using AlmostServiceBus.Core.Diagnostics;
 using Microsoft.Extensions.Logging;
 
 namespace AlmostServiceBus.Core.Amqp;
@@ -47,14 +49,7 @@ public class SenderLinkEndpoint : LinkEndpoint
             return;
         }
 
-        if (SendDisabledMessage() is { } disabled)
-        {
-            // The entity was disabled after this link attached (an attach is refused outright).
-            Log.LogDebug("RECV rejected on '{Address}': {Reason}", _address, disabled);
-            Reject(messageContext, "com.microsoft:entity-disabled", disabled);
-            return;
-        }
-
+        Activity? activity = null;
         try
         {
             var rawMsg = messageContext.Message;
@@ -75,6 +70,17 @@ public class SenderLinkEndpoint : LinkEndpoint
             else
             {
                 brokeredMessages.Add(ConvertToBrokeredMessage(rawMsg));
+            }
+
+            activity = StartSendActivity(brokeredMessages, messageContext.DeliveryState as global::Amqp.Transactions.TransactionalState);
+
+            if (SendDisabledMessage() is { } disabled)
+            {
+                // The entity was disabled after this link attached (an attach is refused outright).
+                Log.LogDebug("RECV rejected on '{Address}': {Reason}", _address, disabled);
+                BrokerTelemetry.SetError(activity, typeof(EntityDisabledException).FullName!, disabled);
+                Reject(messageContext, "com.microsoft:entity-disabled", disabled);
+                return;
             }
 
             // Transactional send: the transfer's delivery-state carries a txn-id. Buffer the
@@ -103,14 +109,52 @@ public class SenderLinkEndpoint : LinkEndpoint
         catch (SessionRequiredException ex)
         {
             Log.LogDebug("RECV rejected on '{Address}': {Reason}", _address, ex.Message);
+            BrokerTelemetry.SetError(activity, ex);
             Reject(messageContext, "amqp:not-allowed", ex.Message);
         }
         catch (Exception ex)
         {
             Log.LogWarning(ex, "RECV ERROR on '{Address}'", _address);
+            BrokerTelemetry.SetError(activity, ex);
 
             Reject(messageContext, "amqp:internal-error", "Failed to process message");
         }
+        finally
+        {
+            activity?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Starts the span for one transfer: a single message, or a batch. The span is parented on
+    /// the first message's trace context so it joins the sender's trace; a batch also links
+    /// every message's context, as the semantic conventions ask of batch operations.
+    /// </summary>
+    private Activity? StartSendActivity(List<BrokeredMessage> messages, global::Amqp.Transactions.TransactionalState? transaction)
+    {
+        if (!BrokerTelemetry.Source.HasListeners())
+            return null;
+
+        var activity = BrokerTelemetry.StartMessageActivity(
+            "send", "send", ActivityKind.Server, new TelemetryEntity(_context.Name, _address),
+            messages.Count > 0 ? messages[0] : null);
+        if (activity is not { IsAllDataRequested: true })
+            return activity;
+
+        if (messages.Count != 1)
+        {
+            activity.SetTag(AlmostServiceBusDiagnostics.Tags.BatchMessageCount, messages.Count);
+            foreach (var message in messages)
+            {
+                var context = BrokerTelemetry.ExtractContext(message.ApplicationProperties);
+                if (context != default)
+                    activity.AddLink(new ActivityLink(context));
+            }
+        }
+
+        if (transaction is not null)
+            activity.SetTag(AlmostServiceBusDiagnostics.Tags.TransactionId, Convert.ToHexString(transaction.TxnId));
+        return activity;
     }
 
     /// <summary>
@@ -364,22 +408,19 @@ public class SenderLinkEndpoint : LinkEndpoint
             && _scheduledProcessor is not null)
         {
             _scheduledProcessor.Schedule(address, message, _context);
-            return;
-        }
-
-        var (queue, topic) = _context.ResolveSendTarget(address);
-
-        if (queue is not null)
-        {
-            queue.Enqueue(message);
-        }
-        else if (topic is not null)
-        {
-            topic.Publish(message);
         }
         else
         {
-            throw new InvalidOperationException($"No queue or topic found for address '{address}'.");
+            var (queue, topic) = _context.ResolveSendTarget(address);
+
+            if (queue is not null)
+                queue.Enqueue(message);
+            else if (topic is not null)
+                topic.Publish(message);
+            else
+                throw new InvalidOperationException($"No queue or topic found for address '{address}'.");
         }
+
+        BrokerTelemetry.Count(BrokerTelemetry.MessagesSent, new TelemetryEntity(_context.Name, address));
     }
 }

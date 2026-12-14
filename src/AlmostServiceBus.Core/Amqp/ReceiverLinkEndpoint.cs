@@ -1,8 +1,10 @@
+using System.Diagnostics;
 using global::Amqp;
 using global::Amqp.Framing;
 using global::Amqp.Listener;
 using global::Amqp.Types;
 using AlmostServiceBus.Core.Broker;
+using AlmostServiceBus.Core.Diagnostics;
 using Microsoft.Extensions.Logging;
 
 namespace AlmostServiceBus.Core.Amqp;
@@ -112,7 +114,7 @@ public class ReceiverLinkEndpoint : LinkEndpoint
                 {
                     Log.LogDebug("PUMP {MessageId} → '{Queue}'", brokered.MessageId, _queue.Name);
                     var amqpMessage = ConvertToAmqpMessage(brokered);
-                    link.SendMessage(amqpMessage);
+                    Deliver(link, _queue, brokered, amqpMessage);
                     _credit.OnSent();
 
                     // ReceiveAndDelete (pre-settled) mode: auto-complete the message on
@@ -145,6 +147,26 @@ public class ReceiverLinkEndpoint : LinkEndpoint
         {
             Log.LogWarning(ex, "MessagePumpAsync: unexpected error for queue '{Queue}'", _queue.Name);
         }
+    }
+
+    /// <summary>
+    /// Sends a locked message to the client inside a <c>deliver</c> span parented on the message's
+    /// trace context, and counts it as delivered once the transfer is handed to the link.
+    /// </summary>
+    internal static void Deliver(ListenerLink link, QueueEntity queue, BrokeredMessage brokered, Message amqpMessage)
+    {
+        using var activity = BrokerTelemetry.StartMessageActivity(
+            "deliver", "receive", ActivityKind.Server, queue.TelemetryEntity, brokered);
+        try
+        {
+            link.SendMessage(amqpMessage);
+        }
+        catch (Exception ex)
+        {
+            BrokerTelemetry.SetError(activity, ex);
+            throw;
+        }
+        queue.RecordDelivered();
     }
 
     public override void OnDisposition(DispositionContext dispositionContext)
