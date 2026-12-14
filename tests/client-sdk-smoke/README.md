@@ -56,6 +56,10 @@ cd tests/client-sdk-smoke/java
 mvn -q compile exec:java
 ```
 
+`ASB_TRANSPORT=websockets` runs the Python smoke test and the Node smoke and concurrent-connection
+tests over AMQP over WebSockets instead of plain AMQP (see
+[below](#amqp-over-websockets-pythonnodejs)); CI runs both transports.
+
 `ASB_CONNECTION_STRING` overrides the connection string (default is the emulator's
 `RootManageSharedAccessKey` string with `UseDevelopmentEmulator=true`); `ASB_ADMIN_ENDPOINT`
 overrides the admin API base URL (default `http://localhost:5300`).
@@ -113,6 +117,25 @@ the server's AMQP header until the client's header has been forwarded, so the he
 arrives in a later chunk — the same thing a server that waits for the client's header (as Azure
 does) would produce. Without that, only 2 of the 6 connections typically come up before the
 deadline; with it the test finishes in about a second.
+
+## AMQP over WebSockets (Python, Node.js)
+
+With `ASB_TRANSPORT=websockets` the same scenarios run over `ws://localhost:5672/$servicebus/websocket/`,
+which the emulator's multiplexer serves on its normal public port. Two of the three SDKs need a nudge
+to dial plain `ws://` at the right port:
+
+- **Python** drops the connection string's port for WebSockets and would dial
+  `ws://localhost/$servicebus/websocket` (port 80). `smoke.py` passes `custom_endpoint_address` set to
+  the connection string's `Endpoint`, the SDK's own way to aim it elsewhere. pyamqp needs
+  `websocket-client` installed (in `requirements.txt`). It also allows only 1 s to connect, which is
+  why the emulator listens on `::1` as well as `127.0.0.1`: on Windows a refused `::1` attempt alone
+  takes about 2 s.
+- **Node.js** (`@azure/core-amqp`) always builds a `wss://` URL, even with
+  `UseDevelopmentEmulator=true`. It takes the WebSocket constructor from the caller, so
+  [`node/transport.mjs`](node/transport.mjs) passes a subclass of the `ws` package's `WebSocket` that
+  dials `ws://` instead.
+- **Java** is not covered: its WebSocket transport always layers TLS underneath, and the emulator's
+  data plane is plaintext. Pointing it at the emulator ends in a connection reset.
 
 ## Management: plain HTTP (5300) vs. the SDK admin clients over TLS (5301)
 

@@ -9,6 +9,7 @@
     "concurrent": "node concurrent-connections.mjs"
   },
   "dependencies": {
-    "@azure/service-bus": "^7.9.5"
+    "@azure/service-bus": "^7.9.5",
+    "ws": "^8.23.2"
   }
 }

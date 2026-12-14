@@ -168,6 +168,16 @@ jobs:
           pip install -q -r requirements.txt
           python smoke.py
 
+      # Same scenario over AMQP-over-WebSockets (ws://localhost:5672/$servicebus/websocket/),
+      # served by the multiplexer on the same public port.
+      - name: Run Python SDK smoke test (WebSockets)
+        if: matrix.sdk == 'python'
+        timeout-minutes: 5
+        working-directory: tests/client-sdk-smoke/python
+        env:
+          ASB_TRANSPORT: websockets
+        run: python smoke.py
+
       # Exercises the SDK's ServiceBusAdministrationClient against the HTTPS admin endpoint
       # (5301), trusting the emitted CA via REQUESTS_CA_BUNDLE (the requests transport honours it).
       - name: Run Python SDK admin test (HTTPS)
@@ -196,6 +206,14 @@ jobs:
           npm ci --no-audit --no-fund
           node smoke.mjs
 
+      - name: Run Node.js SDK smoke test (WebSockets)
+        if: matrix.sdk == 'node'
+        timeout-minutes: 5
+        working-directory: tests/client-sdk-smoke/node
+        env:
+          ASB_TRANSPORT: websockets
+        run: node smoke.mjs
+
       # Exercises the SDK's ServiceBusAdministrationClient against the plain-HTTP admin endpoint
       # (5300). Since @azure/service-bus 7.10.0 the Node admin client honours
       # UseDevelopmentEmulator=true and drops TLS, the same as .NET — so no CA is needed.
@@ -214,6 +232,15 @@ jobs:
         if: matrix.sdk == 'node'
         timeout-minutes: 5
         working-directory: tests/client-sdk-smoke/node
+        run: node concurrent-connections.mjs
+
+      # The same race over WebSockets: the WebSocket payload goes through the same header gate.
+      - name: Run Node.js concurrent-connection test (WebSockets)
+        if: matrix.sdk == 'node'
+        timeout-minutes: 5
+        working-directory: tests/client-sdk-smoke/node
+        env:
+          ASB_TRANSPORT: websockets
         run: node concurrent-connections.mjs
 
       # ── Java ──

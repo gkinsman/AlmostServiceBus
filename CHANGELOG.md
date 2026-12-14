@@ -4,6 +4,29 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project follows
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- **AMQP over WebSockets.** Clients using the WebSocket transport
+  (`ServiceBusTransportType.AmqpWebSockets` in .NET) now connect. With
+  `UseDevelopmentEmulator=true` the SDKs dial
+  `ws://<host>:<port>/$servicebus/websocket/` on the emulator's normal public
+  port (5672). The multiplexer accepts that upgrade itself and treats the
+  WebSocket payload as a plain AMQP connection, so there is no extra port and
+  everything that works over TCP works over WebSockets. Keep the port in the
+  connection string's `Endpoint`, or WebSocket clients dial port 80. The .NET
+  SDK works as is. Python needs `custom_endpoint_address`, and Node.js needs a
+  WebSocket constructor that dials `ws://` (see the README). The Java SDK
+  always uses TLS for WebSockets, so it can't connect this way.
+
+### Fixed
+- **No more 2-second connect delay on Windows.** When the public port (and
+  5300) is bound to loopback, the emulator now listens on `::1` as well as
+  `127.0.0.1`, as the dashboard and HTTPS admin listeners already did. Before,
+  every client connecting to `localhost` first tried `::1` and waited about
+  2 seconds for Windows to refuse. The Python SDK's WebSocket transport, which
+  gives the connect 1 second, could not reach `localhost` at all.
+
 ## [0.9.0] - 2026-12-12
 
 ### Changed

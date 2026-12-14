@@ -15,8 +15,10 @@
 // turns the hang into a fast, clear failure instead of a multi-minute stall.
 //
 //   ASB_CONNECTION_STRING=... ASB_ADMIN_ENDPOINT=http://localhost:5300 node concurrent-connections.mjs
+//   ASB_TRANSPORT=websockets node concurrent-connections.mjs   # the same over AMQP-over-WebSockets
 
 import { ServiceBusClient } from "@azure/service-bus";
+import { clientOptions } from "./transport.mjs";
 import { randomUUID } from "node:crypto";
 
 const CONNECTION_STRING =
@@ -99,7 +101,7 @@ async function receiveExactly(receiver, count, waitMs) {
 
 // One client's whole workload: open its connection, then run all its links concurrently.
 async function runClient(clientIndex) {
-  const client = new ServiceBusClient(CONNECTION_STRING);
+  const client = new ServiceBusClient(CONNECTION_STRING, clientOptions);
   try {
     const linkWork = [];
     for (let l = 0; l < LINKS_PER_CLIENT; l++) {
