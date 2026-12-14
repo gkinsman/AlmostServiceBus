@@ -10,7 +10,7 @@ namespace AlmostServiceBus.Conformance.Tests;
 /// Base class for conformance tests that run against both the emulator and real Azure Service Bus.
 /// Each test creates its own entities (GUID-based names) and cleans them up after.
 /// </summary>
-public abstract class ConformanceTestBase : IAsyncLifetime
+public abstract partial class ConformanceTestBase : IAsyncLifetime
 {
     protected ServiceBusClient Client { get; private set; } = null!;
     protected ServiceBusAdministrationClient AdminClient { get; private set; } = null!;

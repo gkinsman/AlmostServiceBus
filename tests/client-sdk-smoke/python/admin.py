@@ -24,7 +24,8 @@ import sys
 import uuid
 
 from azure.servicebus import ServiceBusClient, ServiceBusMessage, ServiceBusReceiveMode
-from azure.servicebus.management import ServiceBusAdministrationClient
+from azure.servicebus.exceptions import MessagingEntityDisabledError
+from azure.servicebus.management import EntityStatus, ServiceBusAdministrationClient
 
 ADMIN_CONNECTION_STRING = os.environ.get(
     "ASB_ADMIN_CONNECTION_STRING",
@@ -91,6 +92,23 @@ def main():
     got_queue.max_delivery_count = 8
     admin.update_queue(got_queue)
     check(admin.get_queue(QUEUE).max_delivery_count == 8, "updated maxDeliveryCount persisted")
+
+    step("entity status: SendDisabled refuses sends, Active restores them")
+    status_queue = admin.get_queue(QUEUE)
+    status_queue.status = EntityStatus.SEND_DISABLED
+    admin.update_queue(status_queue)
+    check(admin.get_queue(QUEUE).status == EntityStatus.SEND_DISABLED, "status round-trips")
+    with ServiceBusClient.from_connection_string(DATA_CONNECTION_STRING) as client:
+        try:
+            with client.get_queue_sender(QUEUE) as sender:
+                sender.send_messages(ServiceBusMessage("refused"))
+            check(False, "send to a SendDisabled queue is refused")
+        except MessagingEntityDisabledError:
+            pass
+    status_queue = admin.get_queue(QUEUE)
+    status_queue.status = EntityStatus.ACTIVE
+    admin.update_queue(status_queue)
+    check(admin.get_queue(QUEUE).status == EntityStatus.ACTIVE, "status back to Active")
 
     step("create topic and confirm")
     topic = admin.create_topic(TOPIC, enable_batched_operations=True)

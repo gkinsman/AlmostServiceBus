@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue'
+import { Activity } from 'lucide-vue-next'
 import type { NamespaceInfo } from '../types'
 
-const props = defineProps<{ namespaces: NamespaceInfo[]; selected: string }>()
+const props = defineProps<{ namespaces: NamespaceInfo[]; selected: string; metricsActive?: boolean }>()
 const emit = defineEmits<{ 'update:selected': [value: string] }>()
 
 const query = ref('')
@@ -54,6 +55,10 @@ function timeAgo(iso: string): string {
         @focus="onFocus"
         @blur="onBlur"
       />
+      <a
+        href="#/metrics" class="metrics-link" :class="{ active: metricsActive }"
+        title="Metrics across all namespaces" :aria-current="metricsActive ? 'page' : undefined"
+      ><Activity :size="12" />Metrics</a>
     </div>
 
     <!-- Recents (always visible below search) -->
@@ -94,6 +99,14 @@ function timeAgo(iso: string): string {
 }
 .input-row input:focus { border-color: var(--blue); }
 .input-row input::placeholder { color: var(--blue); }
+.metrics-link {
+  display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0;
+  padding: 6px 8px; border-radius: 6px; border: 1px solid var(--dark-border);
+  color: var(--dark-text-muted); font-size: 11px; font-weight: 600; text-decoration: none;
+  transition: color 0.1s, background 0.1s;
+}
+.metrics-link:hover { color: var(--dark-text); background: var(--dark-surface); }
+.metrics-link.active { color: #fff; background: var(--blue); border-color: var(--blue); }
 
 .recents { padding: 2px 6px 6px; }
 .recent-item {

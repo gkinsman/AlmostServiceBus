@@ -19,14 +19,16 @@ AlmostServiceBus is flexible in how you run it:
 - **AMQP over WebSockets** — `ServiceBusTransportType.AmqpWebSockets` works on the same port as plain AMQP (`ws://localhost:5672/$servicebus/websocket/`); see [AMQP over WebSockets](#amqp-over-websockets)
 - **Queues** with PeekLock, dead-lettering, duplicate detection, and max delivery count
 - **Topics & Subscriptions** with SQL and correlation filters, forwarding, fan-out
-- **Sessions** (FIFO) with session locking, next-available-session, isolated delivery, and session state
+- **Sessions** (FIFO) with session locking, next-available-session, isolated delivery, session state, and session listing (`GetMessageSessionsAsync` / `listMessageSessions` / `listSessions` / `list_queue_sessions`)
+- **Entity status** — `Active`, `Disabled`, `SendDisabled` and `ReceiveDisabled` on queues, topics and subscriptions, enforced with the same `MessagingEntityDisabled` errors as Azure
 - **Scheduled messages** with enqueue-time semantics
 - **AMQP transactions** — `System.Transactions.TransactionScope` works end-to-end, including cross-entity transactions (`EnableCrossEntityTransactions`); commit applies all operations atomically, rollback applies none
 - **Batch message support** — correctly decodes Azure SDK `ServiceBusMessageBatch` transfers
 - **Management API** — Atom XML REST API for queue/topic/subscription CRUD
 - **Plaintext, MS-emulator compatible** — clients connect with `UseDevelopmentEmulator=true`, the same flag used with Microsoft's official Service Bus emulator. No TLS or dev cert needed for .NET. For the Node.js/Java/Python admin clients that require HTTPS, an **opt-in** TLS admin endpoint (port 5301, enabled with `--AdminTlsEnabled true`) is available with a generate-once CA or a certificate you supply.
 - **Container-ready** — ships with a Dockerfile and auto-detects when it runs in a container: binds `0.0.0.0`, advertises its container hostname, and maps it (plus configurable aliases via `ASB_HOST`) to the `default` namespace
-- **Vue diagnostic dashboard** on port 15672
+- **Vue diagnostic dashboard** on port 15672, with a live cross-namespace Metrics page: five-minute charts of message rates, queue depth, connections and links
+- **OpenTelemetry** — broker spans (send, publish, deliver, settle, management, transactions) that join the client's trace through the message's `Diagnostic-Id`, and metrics (message counts, connections, links, queue depth). Shown in the Aspire dashboard out of the box; see [OpenTelemetry](#opentelemetry)
 
 
 ## Installation
@@ -135,6 +137,10 @@ plaintext admin port). Node.js/Python/Java clients still trust the emitted CA on
 [HTTPS admin endpoint](#https-admin-endpoint-nodejs-java-python) section. If the export fails, run
 `dotnet dev-certs https --trust` to create the dev cert.
 
+The emulator sends its traces and metrics to the Aspire dashboard (the resource gets Aspire's
+`OTEL_EXPORTER_OTLP_*` settings), so its spans show inside your services' traces. See
+[OpenTelemetry](#opentelemetry).
+
 ## When to Use (and When Not To)
 
 **Good fit:**
@@ -227,6 +233,8 @@ Everything in these tables runs against the emulator in CI on every commit, so t
 | `--AdminTlsCertPassword` | — | Password for the supplied PFX (file or base64). |
 | `--AdminTlsCertBase64` | — | Base64-encoded PFX, for supplying a certificate via configuration/env var (see Docker). |
 | `--AdminTlsHosts` | — | Extra comma/space-separated hostnames/IPs to add to the auto-generated certificate's SANs. |
+| `--OtlpEndpoint` | — | Export traces and metrics over OTLP to this URL. The standard `OTEL_EXPORTER_OTLP_ENDPOINT` variable does the same. Off when neither is set. |
+| `--OtlpProtocol` | `grpc` | `grpc` or `http/protobuf` (give the base URL; `/v1/traces` and `/v1/metrics` are added). |
 
 Additional ports bound automatically:
 - **5300** — admin HTTP, the port `Azure.Messaging.ServiceBus` uses for management when `UseDevelopmentEmulator=true`
@@ -293,6 +301,32 @@ Per-language trust setup lives in its own guide — [Node.js](certs/nodejs.md),
 [Python](certs/python.md), [Java](certs/java.md) (note: the Java SDK admin client only works on port
 443) and [.NET](certs/dotnet.md). **See [`certs/README.md`](certs/README.md)** for what the emulator
 generates, bring-your-own-certificate instructions, and the full list of certificate options.
+
+## OpenTelemetry
+
+The broker emits traces and metrics through an `ActivitySource` and a `Meter`, both named
+`AlmostServiceBus`, using only `System.Diagnostics`: nothing to install in the core package, and
+next to no cost while nothing listens.
+
+- **Traces.** `send`, `publish` (topic fan-out), `deliver`, settle (`complete`, `abandon`, `defer`,
+  `dead_letter`, `release`), `$management` and HTTP management operations, and transaction
+  `declare`/`commit`/`rollback`. Spans follow the OpenTelemetry messaging conventions
+  (`messaging.system` = `servicebus`) and are parented on the trace context the client put on the
+  message (the Azure SDK's `Diagnostic-Id`, or `traceparent`), so they sit inside the client's trace.
+- **Metrics.** `almostservicebus.messages.{sent,delivered,completed,abandoned,released,deferred,dead_lettered,expired}`,
+  `almostservicebus.connections.active`, `almostservicebus.links.active` and the
+  `almostservicebus.queue.depth` gauge (active, deferred and dead-lettered messages per entity).
+
+Where it goes:
+
+- **Aspire**: to the dashboard, automatically.
+- **CLI tool / Docker**: set `OTEL_EXPORTER_OTLP_ENDPOINT` (and the other standard `OTEL_*`
+  variables), or pass `--OtlpEndpoint http://localhost:4317`.
+- **In-process** (`AlmostServiceBus.TestHost`): add the source and meter to your own pipeline,
+  `.WithTracing(t => t.AddSource(AlmostServiceBusDiagnostics.SourceName))` and
+  `.WithMetrics(m => m.AddMeter(AlmostServiceBusDiagnostics.SourceName))`.
+
+Every span, attribute and instrument is listed in [docs/opentelemetry.md](docs/opentelemetry.md).
 
 ## Known Limitations
 

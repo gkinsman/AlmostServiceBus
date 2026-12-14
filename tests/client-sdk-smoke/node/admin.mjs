@@ -68,6 +68,20 @@ async function main() {
   const updatedQueue = await admin.updateQueue(gotQueue);
   check(updatedQueue.maxDeliveryCount === 8, `updated maxDeliveryCount (${updatedQueue.maxDeliveryCount})`);
 
+  step("entity status: SendDisabled refuses sends, Active restores them");
+  const disabled = await admin.updateQueue({ ...updatedQueue, status: "SendDisabled" });
+  check(disabled.status === "SendDisabled", `status round-trips (${disabled.status})`);
+  {
+    const statusClient = new ServiceBusClient(DATA_CONNECTION_STRING);
+    const statusSender = statusClient.createSender(QUEUE);
+    const refused = await statusSender.sendMessages({ body: "refused" }).then(() => "sent", (e) => e.code);
+    check(refused === "MessagingEntityDisabled", `send to a SendDisabled queue is refused (${refused})`);
+    await statusSender.close();
+    await statusClient.close();
+  }
+  const reenabled = await admin.updateQueue({ ...disabled, status: "Active" });
+  check(reenabled.status === "Active", `status back to Active (${reenabled.status})`);
+
   step("create topic and confirm");
   const topic = await admin.createTopic(TOPIC, { enableBatchedOperations: true });
   check(topic.name === TOPIC, `topic created (${topic.name})`);

@@ -210,6 +210,18 @@ async function main() {
     await next.completeMessage(s2);
     await next.close();
 
+    step("list sessions (com.microsoft:get-message-sessions)");
+    const s3Sender = client.createSender(SESSION_QUEUE);
+    await s3Sender.sendMessages({ body: "s3-0", sessionId: "s3" });
+    await s3Sender.close();
+    const listed = [];
+    for await (const id of client.listMessageSessions(SESSION_QUEUE)) listed.push(id);
+    // Sessions with state come first, then sessions that only have messages; s2 has neither.
+    check(JSON.stringify(listed) === JSON.stringify(["s1", "s3"]), `sessions with state or messages are listed (${listed})`);
+    const updated = [];
+    for await (const id of client.listMessageSessions(SESSION_QUEUE, { sessionStateUpdatedAfter: new Date(Date.now() - 3600_000) })) updated.push(id);
+    check(JSON.stringify(updated) === JSON.stringify(["s1"]), `sessionStateUpdatedAfter lists only sessions whose state changed (${updated})`);
+
     step("topic -> subscription");
     const topicSender = client.createSender(TOPIC);
     await topicSender.sendMessages({ body: "via-topic", applicationProperties: { k: "v" } });

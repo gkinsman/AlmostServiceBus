@@ -1,4 +1,6 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
+using AlmostServiceBus.Core.Diagnostics;
 
 namespace AlmostServiceBus.Core.Broker;
 
@@ -47,6 +49,7 @@ public sealed class TopicEntity
 
     private void Wire(SubscriptionEntity sub)
     {
+        sub.Queue.Topic = this;
         if (_eventBus is not null)
             sub.Queue.SetEventBus(_eventBus, _namespaceName ?? "", $"{Name}/subscriptions/{sub.Name}");
         if (_namespace is not null)
@@ -79,6 +82,27 @@ public sealed class TopicEntity
 
     public string? UserMetadata { get; set; }
 
+    private volatile EntityStatus _status;
+
+    /// <summary>
+    /// <c>Disabled</c> and <c>SendDisabled</c> refuse publishes; <c>Disabled</c> also refuses every subscription's
+    /// receivers. <c>ReceiveDisabled</c> is not a valid topic status (Azure refuses to set it).
+    /// </summary>
+    public EntityStatus Status
+    {
+        get => _status;
+        set
+        {
+            if (_status == value)
+                return;
+            _status = value;
+            foreach (var sub in _subscriptions.Values)
+                sub.Queue.NotifyStatusChanged();
+        }
+    }
+
+    public bool IsSendDisabled => _status.BlocksSend();
+
     // --- Subscription management ---
 
     /// <summary>
@@ -109,16 +133,28 @@ public sealed class TopicEntity
     /// </summary>
     public void Publish(BrokeredMessage message)
     {
-        if (IsDuplicate(message))
-            return;
+        // A child of the send (or forward) that brought the message here; the subscriptions'
+        // filters, actions and any dead-lettering run inside it.
+        using var activity = BrokerTelemetry.StartMessageActivity(
+            "publish", "send", ActivityKind.Internal, new TelemetryEntity(_namespace?.Name ?? _namespaceName, Name), message,
+            preferCurrent: true);
 
+        if (IsDuplicate(message))
+        {
+            activity?.SetTag(AlmostServiceBusDiagnostics.Tags.Duplicate, true);
+            return;
+        }
+
+        var subscriptions = 0;
         foreach (var subscription in _subscriptions.Values)
         {
             var copy = message.Clone();
             if (DefaultMessageTimeToLive < copy.EffectiveTimeToLive)
                 copy.EffectiveTimeToLive = DefaultMessageTimeToLive;
             subscription.DeliverMessage(copy);
+            subscriptions++;
         }
+        activity?.SetTag(AlmostServiceBusDiagnostics.Tags.FanOutSubscriptions, subscriptions);
     }
 
     private bool IsDuplicate(BrokeredMessage message) =>

@@ -25,7 +25,14 @@ public sealed class ScheduledMessageProcessor : IDisposable
     public ScheduledMessageProcessor(NamespaceContext namespaceContext)
     {
         _defaultNamespace = namespaceContext;
+        Diagnostics.BrokerTelemetry.Track(this);
     }
+
+    /// <summary>Scheduled messages waiting, per namespace and entity (for the queue-depth gauge).</summary>
+    internal IEnumerable<(string Namespace, string Entity, int Count)> ScheduledCounts() =>
+        _scheduled
+            .GroupBy(e => (e.Key.NamespaceName, e.Value.EntityName))
+            .Select(g => (g.Key.NamespaceName, g.Key.EntityName, g.Count()));
 
     /// <summary>
     /// Assigns a sequence number, stores the message for deferred delivery, and returns the sequence number.

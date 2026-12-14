@@ -4,7 +4,7 @@ against a running AlmostServiceBus emulator.
 
 Same scenario as the Node and Java smoke tests (see ../README.md): send/receive/complete with
 application properties, peek, lock renewal, abandon + redelivery, dead-letter with reason and
-DLQ receive, sessions with session state, topic -> subscription, scheduled messages.
+DLQ receive, sessions with session state, session listing, topic -> subscription, scheduled messages.
 
 Entities are created through the emulator's plain-HTTP Atom management API using urllib. The
 SDK's own ServiceBusAdministrationClient cannot be used: it hard-codes https:// and the
@@ -254,6 +254,16 @@ def main():
             m = receive_one(sr)
             check(body_text(m) == "s2-0", "s2 message received")
             sr.complete_message(m)
+
+        step("list sessions (com.microsoft:get-message-sessions)")
+        with client.get_queue_sender(SESSION_QUEUE) as sender:
+            sender.send_messages(ServiceBusMessage("s3-0", session_id="s3"))
+        listed = list(client.list_queue_sessions(SESSION_QUEUE))
+        # Sessions with state come first, then sessions that only have messages; s2 has neither.
+        check(listed == ["s1", "s3"], f"sessions with state or messages are listed ({listed})")
+        updated = list(client.list_queue_sessions(
+            SESSION_QUEUE, state_updated_after=datetime.now(timezone.utc) - timedelta(hours=1)))
+        check(updated == ["s1"], f"state_updated_after lists only sessions whose state changed ({updated})")
 
         step("topic -> subscription")
         with client.get_topic_sender(TOPIC) as sender:
