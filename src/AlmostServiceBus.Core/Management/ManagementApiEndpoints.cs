@@ -100,6 +100,10 @@ public static class ManagementApiEndpoints
                 if (InvalidDefaultRule(body) is { } badRule)
                     return badRule;
 
+                if (InvalidStatus(() => AtomXmlReader.ReadSubscriptionProperties(body).Status, EntityStatus.SendDisabled,
+                        $"{ns.Name}:Topic:{topicName}|{subName}") is { } badSubStatus)
+                    return badSubStatus;
+
                 SubscriptionEntity sub;
                 if (isUpdate)
                 {
@@ -126,6 +130,10 @@ public static class ManagementApiEndpoints
 
             if (isTopic)
             {
+                if (InvalidStatus(() => AtomXmlReader.ReadTopicProperties(body).Status, EntityStatus.ReceiveDisabled,
+                        $"{ns.Name}:Topic:{entityName}") is { } badTopicStatus)
+                    return badTopicStatus;
+
                 TopicEntity entity;
                 if (isUpdate)
                 {
@@ -477,11 +485,25 @@ public static class ManagementApiEndpoints
             entity.RequiresDuplicateDetection = props.RequiresDuplicateDetection;
             if (props.DuplicateDetectionHistoryTimeWindow.HasValue)
                 entity.DuplicateDetectionHistoryTimeWindow = props.DuplicateDetectionHistoryTimeWindow.Value;
+            if (props.Status is { } status)
+                entity.Status = status;
         }
         catch
         {
             // Malformed XML — leave defaults
         }
+    }
+
+    // Azure refuses ReceiveDisabled on a topic and SendDisabled on a subscription (the admin client's ArgumentException).
+    private static IResult? InvalidStatus(Func<EntityStatus?> readStatus, EntityStatus invalid, string trackingName)
+    {
+        EntityStatus? status;
+        try { status = readStatus(); }
+        catch { return null; }
+
+        return status == invalid
+            ? ManagementApiErrors.BadRequest($"Entity 'Status' cannot be set to '{invalid}' for '{trackingName}'.")
+            : null;
     }
 
     private static void ApplyTopicProperties(TopicEntity entity, string body)
@@ -501,6 +523,8 @@ public static class ManagementApiEndpoints
             entity.RequiresDuplicateDetection = props.RequiresDuplicateDetection;
             if (props.DuplicateDetectionHistoryTimeWindow.HasValue)
                 entity.DuplicateDetectionHistoryTimeWindow = props.DuplicateDetectionHistoryTimeWindow.Value;
+            if (props.Status is { } status)
+                entity.Status = status;
         }
         catch
         {
@@ -584,6 +608,8 @@ public static class ManagementApiEndpoints
 
             entity.ForwardTo = props.ForwardTo;
             entity.ForwardDeadLetteredMessagesTo = props.ForwardDeadLetteredMessagesTo;
+            if (props.Status is { } status)
+                entity.Status = status;
 
             // If the request embeds a DefaultRuleDescription, replace the $Default rule
             // with the specified rule.  This is how the Azure SDK implements

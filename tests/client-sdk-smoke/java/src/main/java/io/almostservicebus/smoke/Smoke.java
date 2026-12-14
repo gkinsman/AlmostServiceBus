@@ -19,6 +19,7 @@ import java.time.Duration;
 import java.time.OffsetDateTime;
 import java.util.ArrayList;
 import java.util.List;
+import java.time.ZoneOffset;
 import java.util.UUID;
 
 /**
@@ -245,6 +246,20 @@ public final class Smoke {
                 check("s2-0".equals(s2.getBody().toString()), "s2 message received");
                 next.complete(s2);
             }
+        }
+
+        step("list sessions (com.microsoft:get-message-sessions)");
+        try (ServiceBusSenderClient sender = client().sender().queueName(SESSION_QUEUE).buildClient()) {
+            sender.sendMessage(new ServiceBusMessage("s3-0").setSessionId("s3"));
+        }
+        try (ServiceBusSessionReceiverClient sessions = client().sessionReceiver().queueName(SESSION_QUEUE).buildClient()) {
+            List<String> listed = new ArrayList<>();
+            sessions.listSessions().forEach(listed::add);
+            // Sessions with state come first, then sessions that only have messages; s2 has neither.
+            check(List.of("s1", "s3").equals(listed), "sessions with state or messages are listed (" + listed + ")");
+            List<String> updated = new ArrayList<>();
+            sessions.listSessions(OffsetDateTime.now(ZoneOffset.UTC).minusHours(1)).forEach(updated::add);
+            check(List.of("s1").equals(updated), "listSessions(updatedAfter) lists only sessions whose state changed (" + updated + ")");
         }
 
         step("topic -> subscription");

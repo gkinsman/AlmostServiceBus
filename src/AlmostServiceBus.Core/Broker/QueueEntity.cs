@@ -112,7 +112,7 @@ public sealed class QueueEntity : IDisposable
         {
             if (!RequiresSession) return null;
             if (_sessionManager is not null) return _sessionManager;
-            var sm = new SessionManager(LockDuration);
+            var sm = new SessionManager(LockDuration) { TimeProvider = TimeProvider };
             Interlocked.CompareExchange(ref _sessionManager, sm, null);
             return _sessionManager;
         }
@@ -153,6 +153,85 @@ public sealed class QueueEntity : IDisposable
     public TimeSpan DuplicateDetectionHistoryTimeWindow { get; set; } = TimeSpan.FromMinutes(10);
 
     public string? UserMetadata { get; set; }
+
+    private volatile EntityStatus _status;
+
+    /// <summary>
+    /// The entity's own status: the queue's, or for a subscription's queue the subscription's. Changing it
+    /// closes receivers it now refuses (see <see cref="StatusChanged"/>). A dead-letter queue follows its parent.
+    /// </summary>
+    public EntityStatus Status
+    {
+        get => _deadLetterParent?.Status ?? _status;
+        set
+        {
+            if (_status == value)
+                return;
+            _status = value;
+            NotifyStatusChanged();
+        }
+    }
+
+    /// <summary>The topic a subscription's queue belongs to; its <c>Disabled</c> status disables the subscription too.</summary>
+    internal TopicEntity? Topic { get; set; }
+
+    /// <summary>The queue whose dead-letter queue this is, or null.</summary>
+    internal QueueEntity? DeadLetterParent => _deadLetterParent;
+
+    /// <summary>Whether a subscription's queue (or its dead-letter queue).</summary>
+    internal bool IsSubscription => (DeadLetterParent ?? this).Topic is not null;
+
+    /// <summary>Real Service Bus refuses sends to a queue that is <c>Disabled</c> or <c>SendDisabled</c>.</summary>
+    public bool IsSendDisabled => _deadLetterParent is null && _status.BlocksSend();
+
+    /// <summary>
+    /// Receives (and settlement, lock renewal, browsing a queue) are refused when the entity is <c>Disabled</c> or
+    /// <c>ReceiveDisabled</c>, when its parent is (for a dead-letter queue), or when a subscription's topic is <c>Disabled</c>.
+    /// </summary>
+    public bool IsReceiveDisabled =>
+        _deadLetterParent is { } parent
+            ? parent.IsReceiveDisabled
+            : _status.BlocksReceive() || Topic?.Status == EntityStatus.Disabled;
+
+    /// <summary>Raised when this entity's effective status may have changed (its own, its parent's or its topic's).</summary>
+    internal event Action? StatusChanged;
+
+    internal void NotifyStatusChanged()
+    {
+        StatusChanged?.Invoke();
+        _deadLetterQueue?.NotifyStatusChanged();
+    }
+
+    /// <summary>
+    /// The entity's name as Service Bus writes it in errors raised on an open link or a management request:
+    /// <c>{namespace}:Queue:{queue}</c> or <c>{namespace}:Topic:{topic}|{subscription}</c>.
+    /// </summary>
+    internal string TrackingName
+    {
+        get
+        {
+            var owner = DeadLetterParent ?? this;
+            var ns = owner._namespace?.Name ?? owner._namespaceName ?? "default";
+            const string separator = "/Subscriptions/";
+            var at = owner.Name.LastIndexOf(separator, StringComparison.OrdinalIgnoreCase);
+            return owner.Topic is not null && at > 0
+                ? $"{ns}:Topic:{owner.Name[..at]}|{owner.Name[(at + separator.Length)..]}"
+                : $"{ns}:Queue:{owner.Name}";
+        }
+    }
+
+    /// <summary>Azure's text for a refused receive-side operation on an open link or a management request.</summary>
+    internal string ReceiveDisabledMessage =>
+        (DeadLetterParent ?? this)._status == EntityStatus.ReceiveDisabled
+            ? $"Messaging entity '{TrackingName}' is currently disabled for Receive operations."
+            : $"Messaging entity '{TrackingName}' is currently disabled.";
+
+    /// <summary>Throws <see cref="EntityDisabledException"/> when receive-side operations are refused.</summary>
+    internal void ThrowIfReceiveDisabled()
+    {
+        if (IsReceiveDisabled)
+            throw new EntityDisabledException(ReceiveDisabledMessage);
+    }
 
     /// <summary>
     /// Approximate count of messages currently in the queue.
@@ -1111,6 +1190,21 @@ public sealed class QueueEntity : IDisposable
     /// Returns a snapshot of messages in the queue without removing them.
     /// Active messages are shown first, then most recent consumed/dead-lettered.
     /// </summary>
+    /// <summary>
+    /// Sessions with a message in this queue that is available, locked or deferred (scheduled messages live in
+    /// the <see cref="ScheduledMessageProcessor"/>). Real Service Bus lists all of them.
+    /// </summary>
+    internal HashSet<string> LiveSessionIds()
+    {
+        var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var message in _allMessages.Values.Concat(_deferredBySequence.Values))
+        {
+            if (!string.IsNullOrEmpty(message.SessionId))
+                ids.Add(message.SessionId);
+        }
+        return ids;
+    }
+
     public IReadOnlyList<BrokeredMessage> PeekMessages(int maxCount = 50)
     {
         // Show active messages first (by sequence number), then recent non-active ones.

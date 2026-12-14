@@ -22,6 +22,31 @@ is the reference. Some of these surface errors that the emulator used to hide.
   SDK works as is. Python needs `custom_endpoint_address`, and Node.js needs a
   WebSocket constructor that dials `ws://` (see the README). The Java SDK
   always uses TLS for WebSockets, so it can't connect this way.
+- **Entity status.** Queues, topics and subscriptions take a `Status` of
+  `Active`, `Disabled`, `SendDisabled` or `ReceiveDisabled`, set through
+  `ServiceBusAdministrationClient` (the Atom XML `Status` element) or the
+  entities' `Status` property in code. It is enforced as a real namespace
+  does, with `com.microsoft:entity-disabled` (`MessagingEntityDisabled` in the
+  SDKs): sends and scheduling are refused on a `Disabled`/`SendDisabled`
+  queue or topic; receives, session accepts, settlement and lock renewal on a
+  `Disabled`/`ReceiveDisabled` queue (and its dead-letter queue) or
+  subscription. Links are refused at attach, an open sender's next transfer
+  is rejected, and an open receiver is detached as soon as its entity stops
+  allowing receives. A disabled topic also disables its subscriptions'
+  receives and reports them as `Disabled`. A disabled subscription still
+  takes its copy of every publish, and peeking over `$management` works in
+  any status. Auto-forwarding into a `Disabled` or `SendDisabled` target
+  dead-letters the message on the source. Azure refuses `ReceiveDisabled` on
+  a topic and `SendDisabled` on a subscription, and so does the emulator.
+- **Session listing.** The `$management` operation
+  `com.microsoft:get-message-sessions`, behind .NET's
+  `ServiceBusClient.GetMessageSessionsAsync`, Node's `listMessageSessions`,
+  Java's `listSessions` and Python's `list_queue_sessions` /
+  `list_subscription_sessions`. It lists sessions with state, then sessions
+  with any message (available, locked, deferred or scheduled), in the order a
+  real namespace does, and with a "state updated after" time only the
+  sessions whose state was set since. Paging, the 204 end-of-list reply and
+  the error replies match Azure's.
 
 ### Changed
 - **Settling a message whose lock has run out fails at once.** Complete,
@@ -70,6 +95,9 @@ is the reference. Some of these surface errors that the emulator used to hide.
   one-second delay, so the session's next message could be delivered first.
 - **A receiver closing after its session lock expired no longer releases the
   lock that another receiver has since taken.**
+- **Accepting a named session that has no messages yet succeeds at once.** It
+  used to wait for a message and time out, so a client could not set state on
+  a new session; real Service Bus locks the empty session straight away.
 
 ## [0.9.0] - 2026-12-12
 

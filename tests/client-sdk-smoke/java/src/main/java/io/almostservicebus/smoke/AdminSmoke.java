@@ -2,6 +2,8 @@ package io.almostservicebus.smoke;
 
 import com.azure.core.exception.ResourceNotFoundException;
 import com.azure.messaging.servicebus.ServiceBusClientBuilder;
+import com.azure.messaging.servicebus.ServiceBusException;
+import com.azure.messaging.servicebus.ServiceBusFailureReason;
 import com.azure.messaging.servicebus.ServiceBusMessage;
 import com.azure.messaging.servicebus.ServiceBusReceivedMessage;
 import com.azure.messaging.servicebus.ServiceBusReceiverClient;
@@ -11,6 +13,7 @@ import com.azure.messaging.servicebus.administration.ServiceBusAdministrationCli
 import com.azure.messaging.servicebus.administration.models.CreateQueueOptions;
 import com.azure.messaging.servicebus.administration.models.CreateRuleOptions;
 import com.azure.messaging.servicebus.administration.models.CreateSubscriptionOptions;
+import com.azure.messaging.servicebus.administration.models.EntityStatus;
 import com.azure.messaging.servicebus.administration.models.QueueProperties;
 import com.azure.messaging.servicebus.administration.models.SqlRuleFilter;
 import com.azure.messaging.servicebus.administration.models.SubscriptionProperties;
@@ -109,6 +112,20 @@ public final class AdminSmoke {
         gotQueue.setMaxDeliveryCount(8);
         admin.updateQueue(gotQueue);
         check(admin.getQueue(QUEUE).getMaxDeliveryCount() == 8, "updated maxDeliveryCount persisted");
+
+        step("entity status: SendDisabled refuses sends, Active restores them");
+        admin.updateQueue(admin.getQueue(QUEUE).setStatus(EntityStatus.SEND_DISABLED));
+        check(EntityStatus.SEND_DISABLED.equals(admin.getQueue(QUEUE).getStatus()), "status round-trips");
+        try (ServiceBusSenderClient sender = new ServiceBusClientBuilder()
+                .connectionString(DATA_CONNECTION_STRING).sender().queueName(QUEUE).buildClient()) {
+            sender.sendMessage(new ServiceBusMessage("refused"));
+            check(false, "send to a SendDisabled queue is refused");
+        } catch (ServiceBusException e) {
+            check(e.getReason() == ServiceBusFailureReason.MESSAGING_ENTITY_DISABLED,
+                "send to a SendDisabled queue is refused (" + e.getReason() + ")");
+        }
+        admin.updateQueue(admin.getQueue(QUEUE).setStatus(EntityStatus.ACTIVE));
+        check(EntityStatus.ACTIVE.equals(admin.getQueue(QUEUE).getStatus()), "status back to Active");
 
         step("create topic and confirm");
         check(TOPIC.equals(admin.createTopic(TOPIC).getName()), "topic created (" + TOPIC + ")");

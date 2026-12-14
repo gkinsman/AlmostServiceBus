@@ -16,12 +16,13 @@ Each script drives the same scenario and stops at the first failed check:
 | Abandon | redelivery with delivery count + 1 |
 | Dead-letter | with reason and description; received from the `$DeadLetterQueue` sub-queue with both intact |
 | Sessions | FIFO within a session, session state round-trip, session lock renewal, next-available session |
+| Session listing | `com.microsoft:get-message-sessions`: all sessions with state or messages, and only those whose state changed since a time |
 | Topic | publish → subscription receive, application properties preserved |
 | Scheduled | scheduled message is not delivered early and arrives after the scheduled time |
 
 Each language also has an **admin test** (`admin.py` / `admin.mjs` / `AdminSmoke`) that exercises
 the management interface end-to-end — queue / topic / subscription / rule create, get, list,
-update and delete, plus a data-plane send/receive on an admin-created entity. All three use the
+update and delete, entity status (a `SendDisabled` queue refuses sends), plus a data-plane send/receive on an admin-created entity. All three use the
 SDK's `ServiceBusAdministrationClient`. Node targets the plain-HTTP admin endpoint (`5300`) —
 `@azure/service-bus` 7.10.0+ honours `UseDevelopmentEmulator=true` there; Python targets the
 HTTPS admin endpoint (`5301`);

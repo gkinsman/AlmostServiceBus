@@ -47,6 +47,14 @@ public class SenderLinkEndpoint : LinkEndpoint
             return;
         }
 
+        if (SendDisabledMessage() is { } disabled)
+        {
+            // The entity was disabled after this link attached (an attach is refused outright).
+            Log.LogDebug("RECV rejected on '{Address}': {Reason}", _address, disabled);
+            Reject(messageContext, "com.microsoft:entity-disabled", disabled);
+            return;
+        }
+
         try
         {
             var rawMsg = messageContext.Message;
@@ -159,6 +167,17 @@ public class SenderLinkEndpoint : LinkEndpoint
             TxnId = txnState.TxnId,
             Outcome = new global::Amqp.Framing.Accepted()
         }, true);
+    }
+
+    /// <summary>Azure's error text when the link's queue or topic now refuses sends, else null.</summary>
+    private string? SendDisabledMessage()
+    {
+        var (queue, topic) = _context.ResolveSendTarget(_address);
+        if (queue?.IsSendDisabled == true)
+            return $"Messaging entity '{_context.Name}:Queue:{queue.Name}' is currently disabled.";
+        if (topic?.IsSendDisabled == true)
+            return $"Messaging entity '{_context.Name}:Topic:{topic.Name}' is currently disabled.";
+        return null;
     }
 
     /// <summary>

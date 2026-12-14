@@ -21,7 +21,8 @@ public record QueueProperties(
     TimeSpan? AutoDeleteOnIdle = null,
     bool RequiresDuplicateDetection = false,
     TimeSpan? DuplicateDetectionHistoryTimeWindow = null,
-    string? ForwardDeadLetteredMessagesTo = null);
+    string? ForwardDeadLetteredMessagesTo = null,
+    EntityStatus? Status = null);
 
 public record TopicProperties(
     TimeSpan DefaultMessageTimeToLive,
@@ -34,7 +35,8 @@ public record TopicProperties(
     string? UserMetadata,
     TimeSpan? AutoDeleteOnIdle = null,
     bool RequiresDuplicateDetection = false,
-    TimeSpan? DuplicateDetectionHistoryTimeWindow = null);
+    TimeSpan? DuplicateDetectionHistoryTimeWindow = null,
+    EntityStatus? Status = null);
 
 public record SubscriptionProperties(
     TimeSpan LockDuration,
@@ -48,7 +50,8 @@ public record SubscriptionProperties(
     bool DeadLetteringOnFilterEvaluationExceptions = true,
     TimeSpan? AutoDeleteOnIdle = null,
     RuleProperties? DefaultRule = null,
-    string? ForwardDeadLetteredMessagesTo = null);
+    string? ForwardDeadLetteredMessagesTo = null,
+    EntityStatus? Status = null);
 
 public record RuleProperties(
     string Name,
@@ -98,7 +101,8 @@ public static class AtomXmlReader
             AutoDeleteOnIdle: ParseOptionalTimeSpan(desc, "AutoDeleteOnIdle"),
             RequiresDuplicateDetection: ParseOptionalBool(desc, "RequiresDuplicateDetection") ?? false,
             DuplicateDetectionHistoryTimeWindow: ParseOptionalTimeSpan(desc, "DuplicateDetectionHistoryTimeWindow"),
-            ForwardDeadLetteredMessagesTo: NormalizeForwardTo(ParseOptionalString(desc, "ForwardDeadLetteredMessagesTo")));
+            ForwardDeadLetteredMessagesTo: NormalizeForwardTo(ParseOptionalString(desc, "ForwardDeadLetteredMessagesTo")),
+            Status: EntityStatusExtensions.Parse(ParseOptionalString(desc, "Status")));
     }
 
     public static TopicProperties ReadTopicProperties(string xml)
@@ -115,7 +119,8 @@ public static class AtomXmlReader
             UserMetadata: ParseOptionalString(desc, "UserMetadata"),
             AutoDeleteOnIdle: ParseOptionalTimeSpan(desc, "AutoDeleteOnIdle"),
             RequiresDuplicateDetection: ParseOptionalBool(desc, "RequiresDuplicateDetection") ?? false,
-            DuplicateDetectionHistoryTimeWindow: ParseOptionalTimeSpan(desc, "DuplicateDetectionHistoryTimeWindow"));
+            DuplicateDetectionHistoryTimeWindow: ParseOptionalTimeSpan(desc, "DuplicateDetectionHistoryTimeWindow"),
+            Status: EntityStatusExtensions.Parse(ParseOptionalString(desc, "Status")));
     }
 
     public static SubscriptionProperties ReadSubscriptionProperties(string xml)
@@ -142,7 +147,8 @@ public static class AtomXmlReader
             DeadLetteringOnFilterEvaluationExceptions: ParseOptionalBool(desc, "DeadLetteringOnFilterEvaluationExceptions") ?? true,
             AutoDeleteOnIdle: ParseOptionalTimeSpan(desc, "AutoDeleteOnIdle"),
             DefaultRule: defaultRule,
-            ForwardDeadLetteredMessagesTo: NormalizeForwardTo(ParseOptionalString(desc, "ForwardDeadLetteredMessagesTo")));
+            ForwardDeadLetteredMessagesTo: NormalizeForwardTo(ParseOptionalString(desc, "ForwardDeadLetteredMessagesTo")),
+            Status: EntityStatusExtensions.Parse(ParseOptionalString(desc, "Status")));
     }
 
     public static RuleProperties ReadRuleProperties(string xml)

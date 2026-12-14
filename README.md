@@ -19,7 +19,8 @@ AlmostServiceBus is flexible in how you run it:
 - **AMQP over WebSockets** — `ServiceBusTransportType.AmqpWebSockets` works on the same port as plain AMQP (`ws://localhost:5672/$servicebus/websocket/`); see [AMQP over WebSockets](#amqp-over-websockets)
 - **Queues** with PeekLock, dead-lettering, duplicate detection, and max delivery count
 - **Topics & Subscriptions** with SQL and correlation filters, forwarding, fan-out
-- **Sessions** (FIFO) with session locking, next-available-session, isolated delivery, and session state
+- **Sessions** (FIFO) with session locking, next-available-session, isolated delivery, session state, and session listing (`GetMessageSessionsAsync` / `listMessageSessions` / `listSessions` / `list_queue_sessions`)
+- **Entity status** — `Active`, `Disabled`, `SendDisabled` and `ReceiveDisabled` on queues, topics and subscriptions, enforced with the same `MessagingEntityDisabled` errors as Azure
 - **Scheduled messages** with enqueue-time semantics
 - **AMQP transactions** — `System.Transactions.TransactionScope` works end-to-end, including cross-entity transactions (`EnableCrossEntityTransactions`); commit applies all operations atomically, rollback applies none
 - **Batch message support** — correctly decodes Azure SDK `ServiceBusMessageBatch` transfers
