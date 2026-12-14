@@ -115,6 +115,15 @@ public class ManagementLinkEndpoint : IRequestProcessor
         catch (Exception ex)
         {
             Log.LogError(ex, "MGMT exception handling operation={Operation}", operation);
+            // Answer rather than leave the client waiting out its whole operation timeout.
+            try
+            {
+                SendErrorResponse(requestContext, 500, ex.Message, errorCondition: "amqp:internal-error");
+            }
+            catch (Exception replyError)
+            {
+                Log.LogDebug(replyError, "MGMT could not send the error reply for operation={Operation}", operation);
+            }
         }
     }
 
@@ -675,10 +684,12 @@ public class ManagementLinkEndpoint : IRequestProcessor
             var encoded = amqpMessage.Encode();
             var bytes = new byte[encoded.Length];
             Array.Copy(encoded.Buffer, encoded.Offset, bytes, 0, encoded.Length);
-            messageList.Add(new Map
-            {
-                { "message", bytes }
-            });
+            // The SDK reads the lock token from beside the message, not from inside it; without
+            // it the message counts as peeked and can't be settled.
+            var entry = new Map { { "message", bytes } };
+            if (Guid.TryParse(brokered.LockToken, out var lockToken))
+                entry["lock-token"] = lockToken;
+            messageList.Add(entry);
         }
 
         var responseBody = new Map
@@ -743,6 +754,25 @@ public class ManagementLinkEndpoint : IRequestProcessor
             }
         }
 
+        // A lost lock (expired, or the token is unknown because the message was already settled)
+        // is refused with 410 Gone and message-lock-lost, or session-lock-lost on a session queue,
+        // as on real Service Bus; an abandon is accepted even then.
+        try
+        {
+            ApplyDispositions(queue, lockTokens, dispositionStatus, propsDict, deadLetterReason, deadLetterDescription);
+        }
+        catch (MessageLockLostException ex)
+        {
+            SendErrorResponse(requestContext, 410, ex.Message, errorCondition: ex.ErrorCondition);
+            return;
+        }
+
+        ReplyOk(requestContext);
+    }
+
+    private static void ApplyDispositions(QueueEntity queue, Guid[] lockTokens, string dispositionStatus,
+        Dictionary<string, object>? propsDict, string? deadLetterReason, string? deadLetterDescription)
+    {
         foreach (var token in lockTokens)
         {
             var lockTokenStr = token.ToString();
@@ -764,8 +794,6 @@ public class ManagementLinkEndpoint : IRequestProcessor
                     break;
             }
         }
-
-        ReplyOk(requestContext);
     }
 
     /// <summary>

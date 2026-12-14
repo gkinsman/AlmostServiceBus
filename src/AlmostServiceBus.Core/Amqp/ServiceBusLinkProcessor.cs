@@ -513,6 +513,7 @@ public class ServiceBusLinkProcessor : ILinkProcessor
         var preSettled = (byte)attachContext.Attach.SndSettleMode == 1;
         var endpoint = new SessionReceiverLinkEndpoint(queue, session, preSettled, _transactions);
         attachContext.Complete(endpoint, 0);
+        endpoint.WatchSessionLock(attachContext.Link);
     }
 
     /// <summary>

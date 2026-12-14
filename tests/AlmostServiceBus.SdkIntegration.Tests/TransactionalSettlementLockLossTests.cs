@@ -8,11 +8,11 @@ namespace AlmostServiceBus.SdkIntegration.Tests;
 /// What happens when a message's PeekLock is lost (slow processing / thread-pool starvation
 /// under load) while it is being settled — non-transactionally vs inside a transaction.
 ///
-/// A transactional Complete is buffered and applied at commit. The commit must not silently
-/// drop it: if the lock is gone by commit time the discharge is rejected so the client sees
-/// the failure, rather than the broker reporting a clean commit that quietly left the message
-/// un-consumed (which otherwise surfaces downstream as an "untouched" message reappearing
-/// with a bumped DeliveryCount even though the operation reported success).
+/// A transactional Complete is buffered and applied at commit. As on real Service Bus, the lock
+/// is checked when the transactional disposition arrives: a lost lock is refused there
+/// (MessageLockLost) and the transaction's discharge fails, rather than the broker reporting a
+/// clean commit that quietly left the message un-consumed. A settle accepted while the lock held
+/// commits even if the lock runs out before the commit (see the conformance suite).
 /// </summary>
 public class TransactionalSettlementLockLossTests : IAsyncLifetime
 {
@@ -56,11 +56,10 @@ public class TransactionalSettlementLockLossTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// Regression for the fix: a Complete buffered inside a transaction whose lock is lost
-    /// before commit must NOT be silently dropped. The commit's prepare phase sees the lock is
-    /// gone, rolls the transaction back, and the coordinator rejects the discharge — so the SDK
-    /// surfaces the failure (committing the scope throws) instead of reporting a clean commit
-    /// that quietly left the message un-consumed.
+    /// A Complete sent inside a transaction after the lock was lost must NOT be silently dropped:
+    /// the disposition is refused, which dooms the transaction, and the coordinator rejects the
+    /// discharge — so the SDK surfaces the failure instead of reporting a clean commit that
+    /// quietly left the message un-consumed.
     /// </summary>
     [Fact]
     public async Task Transactional_complete_on_lost_lock_is_surfaced_not_silently_committed()
