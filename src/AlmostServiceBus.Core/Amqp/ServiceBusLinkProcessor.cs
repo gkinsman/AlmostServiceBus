@@ -110,6 +110,12 @@ public class ServiceBusLinkProcessor : ILinkProcessor
                 return;
             }
 
+            if (sendQueue?.IsSendDisabled == true || sendTopic?.IsSendDisabled == true)
+            {
+                attachContext.Complete(EntityDisabledError(EntityDisabledAt(attachContext, address)));
+                return;
+            }
+
             var endpoint = new SenderLinkEndpoint(context, address, _scheduledProcessor, _transactions);
             attachContext.Complete(endpoint, 300);
         }
@@ -191,6 +197,12 @@ public class ServiceBusLinkProcessor : ILinkProcessor
                 return;
             }
 
+            if (queue.IsReceiveDisabled)
+            {
+                attachContext.Complete(EntityDisabledError(ReceiveDisabledAttachMessage(attachContext, queue, address)));
+                return;
+            }
+
             if (queue.AutoForwards)
             {
                 attachContext.Complete(new Error(new Symbol("amqp:not-allowed"))
@@ -219,7 +231,53 @@ public class ServiceBusLinkProcessor : ILinkProcessor
             var preSettled = (byte)attachContext.Attach.SndSettleMode == 1;
             var endpoint = new ReceiverLinkEndpoint(queue, preSettled, _transactions);
             attachContext.Complete(endpoint, 0);
+            CloseWhenReceiveDisabled(attachContext.Link, queue);
         }
+    }
+
+    private static readonly Symbol EntityDisabledCondition = new("com.microsoft:entity-disabled");
+
+    internal static Error EntityDisabledError(string description) =>
+        new(EntityDisabledCondition) { Description = description };
+
+    /// <summary>Azure's text for an attach refused because of the entity's status.</summary>
+    private static string EntityDisabledAt(AttachContext attachContext, string address) =>
+        $"Messaging entity 'sb://{GetOpenHostName(attachContext.Link.Session.Connection) ?? "localhost"}/{address}' is currently disabled.";
+
+    /// <summary>
+    /// A subscription refusing receives because of its own status names itself the way an open link's error does
+    /// ("{namespace}:Topic:{topic}|{subscription}"); everything else (queues, dead-letter queues, a subscription whose
+    /// topic is disabled) is named by its address.
+    /// </summary>
+    private static string ReceiveDisabledAttachMessage(AttachContext attachContext, QueueEntity queue, string address) =>
+        queue.IsSubscription && queue.DeadLetterParent is null && queue.Topic!.Status != EntityStatus.Disabled
+            ? queue.ReceiveDisabledMessage
+            : EntityDisabledAt(attachContext, address);
+
+    /// <summary>
+    /// Detaches an open receiver link, with <c>com.microsoft:entity-disabled</c>, as soon as its entity stops
+    /// allowing receives. Real Service Bus does the same; without it a receiver waiting on an empty queue would
+    /// never learn of the change.
+    /// </summary>
+    internal static void CloseWhenReceiveDisabled(ListenerLink link, QueueEntity queue)
+    {
+        Action? onChange = null;
+        onChange = () =>
+        {
+            if (!queue.IsReceiveDisabled)
+                return;
+            queue.StatusChanged -= onChange;
+            try
+            {
+                link.Close(TimeSpan.Zero, EntityDisabledError(queue.ReceiveDisabledMessage));
+            }
+            catch (Exception ex)
+            {
+                Log.LogDebug(ex, "Closing receiver link on disabled entity '{Queue}' failed", queue.Name);
+            }
+        };
+        queue.StatusChanged += onChange;
+        link.AddClosedCallback((_, _) => queue.StatusChanged -= onChange);
     }
 
     /// <summary>
@@ -239,6 +297,12 @@ public class ServiceBusLinkProcessor : ILinkProcessor
             {
                 Description = $"Session-enabled queue '{address}' not found."
             });
+            return;
+        }
+
+        if (queue.IsReceiveDisabled)
+        {
+            attachContext.Complete(EntityDisabledError(ReceiveDisabledAttachMessage(attachContext, queue, address)));
             return;
         }
 
@@ -513,6 +577,8 @@ public class ServiceBusLinkProcessor : ILinkProcessor
         var preSettled = (byte)attachContext.Attach.SndSettleMode == 1;
         var endpoint = new SessionReceiverLinkEndpoint(queue, session, preSettled, _transactions);
         attachContext.Complete(endpoint, 0);
+        endpoint.WatchSessionLock(attachContext.Link);
+        CloseWhenReceiveDisabled(attachContext.Link, queue);
     }
 
     /// <summary>
@@ -532,21 +598,27 @@ public class ServiceBusLinkProcessor : ILinkProcessor
         }
 
         // 2. Fall back to hostname from OPEN frame
+        var host = GetOpenHostName(connection);
+        if (host is not null && !EmulatorNetwork.IsDefaultNamespaceHost(host))
+            return _registry.GetOrCreate(host.Split('.')[0]);
+
+        // 3. Default
+        return _registry.GetOrCreate("default");
+    }
+
+    /// <summary>The host name the client put in its AMQP Open frame, if any.</summary>
+    private static string? GetOpenHostName(Connection connection)
+    {
         try
         {
             var openProp = connection.GetType().GetProperty("Open",
                 System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
             if (openProp?.GetValue(connection) is Open open && !string.IsNullOrEmpty(open.HostName))
-            {
-                var host = open.HostName;
-                if (!EmulatorNetwork.IsDefaultNamespaceHost(host))
-                    return _registry.GetOrCreate(host.Split('.')[0]);
-            }
+                return open.HostName;
         }
         catch { }
 
-        // 3. Default
-        return _registry.GetOrCreate("default");
+        return null;
     }
 
     /// <summary>

@@ -16,12 +16,13 @@ Each script drives the same scenario and stops at the first failed check:
 | Abandon | redelivery with delivery count + 1 |
 | Dead-letter | with reason and description; received from the `$DeadLetterQueue` sub-queue with both intact |
 | Sessions | FIFO within a session, session state round-trip, session lock renewal, next-available session |
+| Session listing | `com.microsoft:get-message-sessions`: all sessions with state or messages, and only those whose state changed since a time |
 | Topic | publish → subscription receive, application properties preserved |
 | Scheduled | scheduled message is not delivered early and arrives after the scheduled time |
 
 Each language also has an **admin test** (`admin.py` / `admin.mjs` / `AdminSmoke`) that exercises
 the management interface end-to-end — queue / topic / subscription / rule create, get, list,
-update and delete, plus a data-plane send/receive on an admin-created entity. All three use the
+update and delete, entity status (a `SendDisabled` queue refuses sends), plus a data-plane send/receive on an admin-created entity. All three use the
 SDK's `ServiceBusAdministrationClient`. Node targets the plain-HTTP admin endpoint (`5300`) —
 `@azure/service-bus` 7.10.0+ honours `UseDevelopmentEmulator=true` there; Python targets the
 HTTPS admin endpoint (`5301`);
@@ -55,6 +56,10 @@ node concurrent-connections.mjs   # concurrency regression guard, see below
 cd tests/client-sdk-smoke/java
 mvn -q compile exec:java
 ```
+
+`ASB_TRANSPORT=websockets` runs the Python smoke test and the Node smoke and concurrent-connection
+tests over AMQP over WebSockets instead of plain AMQP (see
+[below](#amqp-over-websockets-pythonnodejs)); CI runs both transports.
 
 `ASB_CONNECTION_STRING` overrides the connection string (default is the emulator's
 `RootManageSharedAccessKey` string with `UseDevelopmentEmulator=true`); `ASB_ADMIN_ENDPOINT`
@@ -113,6 +118,25 @@ the server's AMQP header until the client's header has been forwarded, so the he
 arrives in a later chunk — the same thing a server that waits for the client's header (as Azure
 does) would produce. Without that, only 2 of the 6 connections typically come up before the
 deadline; with it the test finishes in about a second.
+
+## AMQP over WebSockets (Python, Node.js)
+
+With `ASB_TRANSPORT=websockets` the same scenarios run over `ws://localhost:5672/$servicebus/websocket/`,
+which the emulator's multiplexer serves on its normal public port. Two of the three SDKs need a nudge
+to dial plain `ws://` at the right port:
+
+- **Python** drops the connection string's port for WebSockets and would dial
+  `ws://localhost/$servicebus/websocket` (port 80). `smoke.py` passes `custom_endpoint_address` set to
+  the connection string's `Endpoint`, the SDK's own way to aim it elsewhere. pyamqp needs
+  `websocket-client` installed (in `requirements.txt`). It also allows only 1 s to connect, which is
+  why the emulator listens on `::1` as well as `127.0.0.1`: on Windows a refused `::1` attempt alone
+  takes about 2 s.
+- **Node.js** (`@azure/core-amqp`) always builds a `wss://` URL, even with
+  `UseDevelopmentEmulator=true`. It takes the WebSocket constructor from the caller, so
+  [`node/transport.mjs`](node/transport.mjs) passes a subclass of the `ws` package's `WebSocket` that
+  dials `ws://` instead.
+- **Java** is not covered: its WebSocket transport always layers TLS underneath, and the emulator's
+  data plane is plaintext. Pointing it at the emulator ends in a connection reset.
 
 ## Management: plain HTTP (5300) vs. the SDK admin clients over TLS (5301)
 

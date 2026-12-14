@@ -4,7 +4,10 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.HttpResults;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using AlmostServiceBus.Core.Broker;
+using AlmostServiceBus.Core.Diagnostics;
 
 namespace AlmostServiceBus.Core.Dashboard;
 
@@ -25,6 +28,7 @@ namespace AlmostServiceBus.Core.Dashboard;
 /// DELETE /api/dashboard/namespaces/{ns}/topics/{topic}/subscriptions/{subscription}/messages
 /// DELETE /api/dashboard/namespaces/{ns}/topics/{topic}/subscriptions/{subscription}/deadletter
 /// GET    /api/dashboard/diagnostics
+/// GET    /api/dashboard/metrics[?since={timestamp}][&namespace={ns}]
 /// </code>
 /// Entity names may contain slashes (MassTransit and Wolverine both produce hierarchical
 /// names), so they travel percent-encoded as a single path segment; see <see cref="EntityName"/>.
@@ -38,10 +42,20 @@ public static class DashboardApiEndpoints
         NamespaceRegistry registry,
         EmulatorInfo info)
     {
+        // Start counting now, before the broker takes traffic: the Metrics page shows totals since
+        // then. The sampler keeps the page's last few minutes and stops with the app.
+        var sampler = new BrokerMetricsSampler(BrokerMetricsCollector.Shared, registry);
+        sampler.Start();
+        app.ServiceProvider.GetService<IHostApplicationLifetime>()?.ApplicationStopping.Register(sampler.Dispose);
+
         var api = app.MapGroup("/api/dashboard");
         api.MapGet("/info", () => info);
         api.MapGet("/namespaces", ListNamespaces);
-        api.MapGet("/diagnostics", Diagnostics);
+        api.MapGet("/diagnostics", () => Diagnostics(sampler.Read(includeHistory: false)));
+        // ?since= returns only the samples taken after it, for a page that already has the rest;
+        // ?namespace= makes the history that namespace's instead of the overall figures.
+        api.MapGet("/metrics", (DateTimeOffset? since, string? @namespace) =>
+            sampler.Read(since, namespaceName: string.IsNullOrEmpty(@namespace) ? null : @namespace));
 
         var namespaceGroup = api.MapGroup("/namespaces/{ns}");
         namespaceGroup.MapGet("/entities", Entities);
@@ -141,7 +155,8 @@ public static class DashboardApiEndpoints
         return TypedResults.Ok();
     }
 
-    private static object Diagnostics()
+    /// <summary>Process and thread-pool health, plus the broker's metrics (as served by <c>/metrics</c>).</summary>
+    private static object Diagnostics(BrokerMetrics broker)
     {
         ThreadPool.GetAvailableThreads(out var workerAvail, out var ioAvail);
         ThreadPool.GetMaxThreads(out var workerMax, out var ioMax);
@@ -164,6 +179,7 @@ public static class DashboardApiEndpoints
                 gen1Collections = GC.CollectionCount(1),
                 gen2Collections = GC.CollectionCount(2),
             },
+            broker,
         };
     }
 

@@ -1,8 +1,10 @@
+using System.Diagnostics;
 using global::Amqp;
 using global::Amqp.Framing;
 using global::Amqp.Listener;
 using global::Amqp.Types;
 using AlmostServiceBus.Core.Broker;
+using AlmostServiceBus.Core.Diagnostics;
 using Microsoft.Extensions.Logging;
 
 namespace AlmostServiceBus.Core.Amqp;
@@ -112,7 +114,7 @@ public class ReceiverLinkEndpoint : LinkEndpoint
                 {
                     Log.LogDebug("PUMP {MessageId} → '{Queue}'", brokered.MessageId, _queue.Name);
                     var amqpMessage = ConvertToAmqpMessage(brokered);
-                    link.SendMessage(amqpMessage);
+                    Deliver(link, _queue, brokered, amqpMessage);
                     _credit.OnSent();
 
                     // ReceiveAndDelete (pre-settled) mode: auto-complete the message on
@@ -147,6 +149,26 @@ public class ReceiverLinkEndpoint : LinkEndpoint
         }
     }
 
+    /// <summary>
+    /// Sends a locked message to the client inside a <c>deliver</c> span parented on the message's
+    /// trace context, and counts it as delivered once the transfer is handed to the link.
+    /// </summary>
+    internal static void Deliver(ListenerLink link, QueueEntity queue, BrokeredMessage brokered, Message amqpMessage)
+    {
+        using var activity = BrokerTelemetry.StartMessageActivity(
+            "deliver", "receive", ActivityKind.Server, queue.TelemetryEntity, brokered);
+        try
+        {
+            link.SendMessage(amqpMessage);
+        }
+        catch (Exception ex)
+        {
+            BrokerTelemetry.SetError(activity, ex);
+            throw;
+        }
+        queue.RecordDelivered();
+    }
+
     public override void OnDisposition(DispositionContext dispositionContext)
     {
         var lockToken = GetLockTokenStatic(dispositionContext.Message);
@@ -170,43 +192,68 @@ public class ReceiverLinkEndpoint : LinkEndpoint
         // rollback nothing is applied and the lock simply expires (redelivery bumps DeliveryCount).
         if (dispositionContext.DeliveryState is global::Amqp.Transactions.TransactionalState txnState)
         {
-            EnlistTransactionalSettlement(dispositionContext, txnState, lockToken);
+            EnlistTransactionalSettlement(_queue, _transactions, dispositionContext, txnState, lockToken, SettleMessage);
             return;
         }
 
         try
         {
+            _queue.ThrowIfReceiveDisabled();
             if (lockToken is not null && dispositionContext.DeliveryState is not null)
                 SettleMessage(lockToken, dispositionContext.DeliveryState);
 
             SettleWithClientOutcome(dispositionContext);
         }
-        catch (MessageLockLostException)
+        catch (EntityDisabledException ex)
         {
-            // The message lock has expired and the message has been re-enqueued.
-            // Send a Rejected disposition with com.microsoft:message-lock-lost so
-            // the Azure SDK raises ServiceBusException(Reason=MessageLockLost).
-            // We use Link.DisposeMessage instead of dispositionContext.Complete(Error)
-            // because the latter detaches the entire link.
-            Log.LogDebug("DISP lock={LockToken} LOCK EXPIRED (re-enqueued) queue='{Queue}'", lockToken, _queue.Name);
-            try
-            {
-                dispositionContext.Link.DisposeMessage(dispositionContext.Message, new Rejected
-                {
-                    Error = new Error(new Symbol("com.microsoft:message-lock-lost"))
-                    {
-                        Description = "The lock supplied is invalid. Either the lock expired, or the message has already been removed from the queue."
-                    }
-                }, true);
-            }
-            catch (Exception ex)
-            {
-                Log.LogDebug(ex, "Failed to send lock-lost rejection for queue '{Queue}'", _queue.Name);
-            }
+            // Real Service Bus refuses settlement while the entity does not allow receives.
+            ReceiverLinkEndpoint.RejectSettlement(dispositionContext, "com.microsoft:entity-disabled", ex.Message);
+        }
+        catch (MessageLockLostException ex)
+        {
+            Log.LogDebug("DISP lock={LockToken} LOCK LOST queue='{Queue}'", lockToken, _queue.Name);
+            RejectLockLost(dispositionContext, ex);
         }
         catch (Exception ex)
         {
             Log.LogWarning(ex, "OnDisposition failed for queue '{Queue}', lock={LockToken}", _queue.Name, lockToken);
+        }
+    }
+
+    /// <summary>Answers a client settlement with a Rejected outcome carrying an error, which the SDKs raise as a refused settlement.</summary>
+    internal static void RejectSettlement(DispositionContext dispositionContext, string condition, string description)
+    {
+        try
+        {
+            dispositionContext.Link.DisposeMessage(dispositionContext.Message, new Rejected
+            {
+                Error = new Error(new Symbol(condition)) { Description = description }
+            }, true);
+        }
+        catch (Exception ex)
+        {
+            Log.LogDebug(ex, "Failed to send {Condition} rejection", condition);
+        }
+    }
+
+    /// <summary>
+    /// Refuses a settlement whose lock was lost with a Rejected outcome carrying
+    /// com.microsoft:message-lock-lost (session-lock-lost on a session queue), which the Azure SDK
+    /// raises as ServiceBusException with that reason. Uses Link.DisposeMessage rather than
+    /// dispositionContext.Complete(Error), which would detach the whole link.
+    /// </summary>
+    internal static void RejectLockLost(DispositionContext dispositionContext, MessageLockLostException lockLost)
+    {
+        try
+        {
+            dispositionContext.Link.DisposeMessage(dispositionContext.Message, new Rejected
+            {
+                Error = new Error(new Symbol(lockLost.ErrorCondition)) { Description = lockLost.Message }
+            }, true);
+        }
+        catch (Exception ex)
+        {
+            Log.LogDebug(ex, "Failed to send lock-lost rejection for lock {LockToken}", lockLost.LockToken);
         }
     }
 
@@ -215,12 +262,21 @@ public class ReceiverLinkEndpoint : LinkEndpoint
     /// applied only when the client commits the transaction, then echoes a transactional
     /// disposition. Mirrors <see cref="SenderLinkEndpoint"/>'s transactional-send handling.
     /// </summary>
-    private void EnlistTransactionalSettlement(
+    /// <remarks>
+    /// Real Service Bus checks the lock when the transactional disposition arrives: a lost lock
+    /// is refused there and then (MessageLockLost) and dooms the transaction, so its discharge
+    /// fails. A settlement accepted while the lock held is kept for the transaction and commits
+    /// even if the lock would have run out in the meantime.
+    /// </remarks>
+    internal static void EnlistTransactionalSettlement(
+        QueueEntity queue,
+        Broker.Transactions.TransactionManager? transactions,
         DispositionContext dispositionContext,
         global::Amqp.Transactions.TransactionalState txnState,
-        string? lockToken)
+        string? lockToken,
+        Action<string, DeliveryState> settle)
     {
-        if (_transactions is null || lockToken is null)
+        if (transactions is null || lockToken is null)
         {
             // No manager (shouldn't happen — coordinator links are rejected then) or no lock
             // token to act on: fall back to settling normally so the link doesn't stall.
@@ -232,19 +288,32 @@ public class ReceiverLinkEndpoint : LinkEndpoint
         // default to Accepted (complete) if it is somehow absent.
         var outcome = txnState.Outcome ?? new Accepted();
         var token = lockToken;
+        var held = queue.TryHoldForTransaction(token);
 
         try
         {
-            // prepare: validated before any operation in the transaction is applied, so a
-            // settlement whose lock was lost rolls the whole commit back instead of being
-            // silently dropped while the discharge still reports success.
-            _transactions.Enlist(txnState.TxnId,
-                commit: () => SettleMessage(token, outcome),
-                rollback: null,
-                prepare: () => _queue.IsLockValid(token));
+            if (held)
+            {
+                transactions.Enlist(txnState.TxnId,
+                    commit: () =>
+                    {
+                        try { settle(token, outcome); }
+                        finally { queue.ReleaseTransactionHold(token); }
+                    },
+                    rollback: () => queue.ReleaseTransactionHold(token),
+                    // Still pending: nothing outside the transaction settled it meanwhile.
+                    prepare: () => queue.IsLockValid(token));
+            }
+            else
+            {
+                // A refused operation dooms the transaction: its discharge must fail.
+                transactions.Enlist(txnState.TxnId, commit: static () => { }, prepare: static () => false);
+            }
         }
         catch (Broker.Transactions.TransactionNotFoundException)
         {
+            if (held)
+                queue.ReleaseTransactionHold(token);
             dispositionContext.Link.DisposeMessage(dispositionContext.Message, new Rejected
             {
                 Error = new Error(new Symbol("amqp:transaction-unknown-id"))
@@ -252,6 +321,14 @@ public class ReceiverLinkEndpoint : LinkEndpoint
                     Description = "Unknown or already-discharged transaction id."
                 }
             }, true);
+            return;
+        }
+
+        if (!held)
+        {
+            RejectLockLost(dispositionContext, queue.RequiresSession
+                ? new SessionLockLostException(token)
+                : new MessageLockLostException(token));
             return;
         }
 

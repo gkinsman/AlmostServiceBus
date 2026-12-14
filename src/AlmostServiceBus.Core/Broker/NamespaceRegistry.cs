@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using AlmostServiceBus.Core.Diagnostics;
 
 namespace AlmostServiceBus.Core.Broker;
 
@@ -18,6 +19,7 @@ public sealed class NamespaceRegistry
     {
         _eventBus = eventBus;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        BrokerTelemetry.Track(this);
     }
 
     /// <summary>
@@ -51,6 +53,8 @@ public sealed class NamespaceRegistry
     /// <summary>
     /// Returns the names of all registered namespaces.
     /// </summary>
+    internal IEnumerable<NamespaceContext> Contexts => _namespaces.Values;
+
     public IReadOnlyCollection<string> ListNamespaces() =>
         _namespaces.Keys.ToList().AsReadOnly();
 }

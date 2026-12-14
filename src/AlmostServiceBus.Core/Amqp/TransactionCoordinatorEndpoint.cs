@@ -4,6 +4,7 @@ using global::Amqp.Listener;
 using global::Amqp.Transactions;
 using global::Amqp.Types;
 using AlmostServiceBus.Core.Broker.Transactions;
+using AlmostServiceBus.Core.Diagnostics;
 using Microsoft.Extensions.Logging;
 
 namespace AlmostServiceBus.Core.Amqp;
@@ -41,21 +42,36 @@ public sealed class TransactionCoordinatorEndpoint : LinkEndpoint
             switch (UnwrapBody(messageContext.Message))
             {
                 case Declare:
+                {
+                    using var activity = StartActivity("declare", messageContext);
                     var txnId = _transactions.Declare();
+                    activity?.SetTag(AlmostServiceBusDiagnostics.Tags.TransactionId, Convert.ToHexString(txnId));
                     Log.LogDebug("TXN declare → {TxnId}", Convert.ToHexString(txnId));
                     messageContext.Link.DisposeMessage(messageContext.Message, new Declared { TxnId = txnId }, true);
                     break;
+                }
 
                 case Discharge discharge:
+                {
+                    // The buffered sends and settlements run inside this span when it commits.
+                    using var activity = StartActivity(discharge.Fail ? "rollback" : "commit", messageContext);
+                    activity?.SetTag(AlmostServiceBusDiagnostics.Tags.TransactionId, Convert.ToHexString(discharge.TxnId));
+
                     if (discharge.Fail)
                     {
                         var rolledBack = _transactions.Rollback(discharge.TxnId);
                         Log.LogDebug("TXN discharge {TxnId} fail=true found={Found}",
                             Convert.ToHexString(discharge.TxnId), rolledBack);
                         if (rolledBack)
+                        {
+                            activity?.SetTag(AlmostServiceBusDiagnostics.Tags.TransactionOutcome, "rolled_back");
                             messageContext.Link.DisposeMessage(messageContext.Message, new Accepted(), true);
+                        }
                         else
+                        {
+                            BrokerTelemetry.SetError(activity, "amqp:transaction-unknown-id");
                             RejectDischarge(messageContext, "amqp:transaction-unknown-id", "Unknown or already-discharged transaction id.");
+                        }
                         break;
                     }
 
@@ -66,21 +82,26 @@ public sealed class TransactionCoordinatorEndpoint : LinkEndpoint
                     switch (result)
                     {
                         case CommitResult.Committed:
+                            activity?.SetTag(AlmostServiceBusDiagnostics.Tags.TransactionOutcome, "committed");
                             messageContext.Link.DisposeMessage(messageContext.Message, new Accepted(), true);
                             break;
                         case CommitResult.RolledBack:
                             // One or more buffered operations could not be committed (e.g. a
                             // lost message lock). Real ASB does not report such a discharge as
                             // committed — reject so the SDK raises instead of silently dropping.
+                            activity?.SetTag(AlmostServiceBusDiagnostics.Tags.TransactionOutcome, "rolled_back");
+                            BrokerTelemetry.SetError(activity, "amqp:transaction-rollback");
                             RejectDischarge(messageContext, "amqp:transaction-rollback",
                                 "The transaction was rolled back: a buffered operation could not be committed.");
                             break;
                         default:
+                            BrokerTelemetry.SetError(activity, "amqp:transaction-unknown-id");
                             RejectDischarge(messageContext, "amqp:transaction-unknown-id",
                                 "Unknown or already-discharged transaction id.");
                             break;
                     }
                     break;
+                }
 
                 default:
                     Log.LogWarning("TXN coordinator received an unrecognised control message: {Body}",
@@ -101,6 +122,13 @@ public sealed class TransactionCoordinatorEndpoint : LinkEndpoint
             });
         }
     }
+
+    // A transaction isn't about one entity, so its spans are named "{operation} transaction".
+    private static System.Diagnostics.Activity? StartActivity(string operation, MessageContext messageContext) =>
+        BrokerTelemetry.Source.HasListeners()
+            ? BrokerTelemetry.StartOperationActivity(operation, null, "transaction",
+                CbsRequestProcessor.GetNamespaceForConnection(messageContext.Link.Session.Connection))
+            : null;
 
     private static void RejectDischarge(MessageContext messageContext, string condition, string description) =>
         messageContext.Link.DisposeMessage(messageContext.Message, new Rejected

@@ -1,6 +1,7 @@
 using global::Amqp;
 using global::Amqp.Listener;
 using AlmostServiceBus.Core.Broker;
+using AlmostServiceBus.Core.Hosting;
 using Microsoft.Extensions.Logging;
 
 namespace AlmostServiceBus.Core.Amqp;
@@ -30,7 +31,14 @@ public class AmqpServer : IDisposable
 
     public void Start()
     {
-        var address = new Address(_options.Host, _options.Port, null, null, "/", "AMQP");
+        // Pass an IP, never a host name: AMQPNetLite listens on every interface (0.0.0.0 and [::])
+        // when given "localhost", which makes Windows Firewall ask for admin rights each time a
+        // newly built test binary or Host starts.
+        var bindAddress = EmulatorNetwork.ToBindAddress(_options.Host);
+        var host = bindAddress.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6
+            ? $"[{bindAddress}]"
+            : bindAddress.ToString();
+        var address = new Address(host, _options.Port, null, null, "/", "AMQP");
 
         // Build the custom container that handles Coordinator targets gracefully.
         var defaultContext = _registry.GetOrCreate("default");

@@ -8,9 +8,11 @@
 // UseDevelopmentEmulator=true (via @azure/core-amqp) for loopback endpoints.
 //
 //   ASB_CONNECTION_STRING=... ASB_ADMIN_ENDPOINT=http://localhost:5300 node smoke.mjs
+//   ASB_TRANSPORT=websockets node smoke.mjs   # same scenario over AMQP-over-WebSockets
 
 import { ServiceBusClient } from "@azure/service-bus";
 import { randomUUID } from "node:crypto";
+import { clientOptions } from "./transport.mjs";
 
 const CONNECTION_STRING =
   process.env.ASB_CONNECTION_STRING ??
@@ -85,7 +87,7 @@ async function main() {
   r = await mgmt("GET", "$Resources/queues");
   check(r.status === 200 && r.text.includes(QUEUE), "list queues includes the queue");
 
-  const client = new ServiceBusClient(CONNECTION_STRING);
+  const client = new ServiceBusClient(CONNECTION_STRING, clientOptions);
   try {
     step("send with application properties, receive (PeekLock), complete");
     const sender = client.createSender(QUEUE);
@@ -207,6 +209,18 @@ async function main() {
     check(s2.body === "s2-0", "s2 message received");
     await next.completeMessage(s2);
     await next.close();
+
+    step("list sessions (com.microsoft:get-message-sessions)");
+    const s3Sender = client.createSender(SESSION_QUEUE);
+    await s3Sender.sendMessages({ body: "s3-0", sessionId: "s3" });
+    await s3Sender.close();
+    const listed = [];
+    for await (const id of client.listMessageSessions(SESSION_QUEUE)) listed.push(id);
+    // Sessions with state come first, then sessions that only have messages; s2 has neither.
+    check(JSON.stringify(listed) === JSON.stringify(["s1", "s3"]), `sessions with state or messages are listed (${listed})`);
+    const updated = [];
+    for await (const id of client.listMessageSessions(SESSION_QUEUE, { sessionStateUpdatedAfter: new Date(Date.now() - 3600_000) })) updated.push(id);
+    check(JSON.stringify(updated) === JSON.stringify(["s1"]), `sessionStateUpdatedAfter lists only sessions whose state changed (${updated})`);
 
     step("topic -> subscription");
     const topicSender = client.createSender(TOPIC);

@@ -26,6 +26,11 @@ public static class AlmostServiceBusBuilderExtensions
     /// Defaults to <c>15672</c>.
     /// </param>
     /// <returns>A resource builder that can be further configured.</returns>
+    /// <remarks>
+    /// The emulator exports OpenTelemetry traces and metrics (source and meter
+    /// <c>AlmostServiceBus</c>) to the Aspire dashboard, so its send, deliver and settle spans appear
+    /// inside the traces of the applications that use it.
+    /// </remarks>
     public static IResourceBuilder<AlmostServiceBusResource> AddServiceBusEmulator(
         this IDistributedApplicationBuilder builder,
         string name,
@@ -50,7 +55,10 @@ public static class AlmostServiceBusBuilderExtensions
             .WithArgs(args.ToArray())
             .WithEndpoint(port ?? 5672, name: "servicebus", scheme: "tcp", isProxied: false)
             .WithEndpoint(dashboardPort, dashboardPort, name: "dashboard", scheme: "http", isProxied: false)
-            .WithExternalHttpEndpoints();
+            .WithExternalHttpEndpoints()
+            // OTEL_EXPORTER_OTLP_* and OTEL_SERVICE_NAME: the emulator exports its broker spans
+            // and metrics to the Aspire dashboard.
+            .WithOtlpExporter();
 
         // Pass the allocated port to the Host as --Port
         resourceBuilder = resourceBuilder.WithArgs(context =>
@@ -96,7 +104,10 @@ public static class AlmostServiceBusBuilderExtensions
             .WithArgs(args.ToArray())
             .WithEndpoint(port, port, name: "servicebus", scheme: "tcp", isProxied: false)
             .WithEndpoint(dashboardPort, dashboardPort, name: "dashboard", scheme: "http", isProxied: false)
-            .WithExternalHttpEndpoints();
+            .WithExternalHttpEndpoints()
+            // OTEL_EXPORTER_OTLP_* and OTEL_SERVICE_NAME: the emulator exports its broker spans
+            // and metrics to the Aspire dashboard.
+            .WithOtlpExporter();
 
         resourceBuilder = resourceBuilder.WithArgs(context =>
         {

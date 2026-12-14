@@ -1,9 +1,11 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using global::Amqp;
 using global::Amqp.Framing;
 using global::Amqp.Listener;
 using global::Amqp.Types;
 using AlmostServiceBus.Core.Broker;
+using AlmostServiceBus.Core.Diagnostics;
 using Microsoft.Extensions.Logging;
 
 namespace AlmostServiceBus.Core.Amqp;
@@ -52,6 +54,7 @@ public class ManagementLinkEndpoint : IRequestProcessor
     public void Process(RequestContext requestContext)
     {
         var operation = requestContext.Message.ApplicationProperties?["operation"]?.ToString();
+        using var activity = StartActivity(requestContext, operation);
         try
         {
             switch (operation)
@@ -106,21 +109,82 @@ public class ManagementLinkEndpoint : IRequestProcessor
                     SendReply(requestContext, RuleManagementHandler.EnumerateRules(FindScopedSubscription(requestContext), RequestBody(requestContext)));
                     break;
 
+                case "com.microsoft:get-message-sessions":
+                {
+                    var ns = ResolveNamespace(requestContext);
+                    var queue = ResolveScopedQueue(requestContext, ns);
+                    SendReply(requestContext, MessageSessionsHandler.GetMessageSessions(
+                        queue, requestContext.Message.Body, ScheduledSessionIds(ns, queue)));
+                    break;
+                }
+
                 default:
                     // TODO(#192 follow-up): an unknown operation should fail rather than reply OK.
                     ReplyOk(requestContext);
                     break;
             }
         }
+        catch (EntityDisabledException ex)
+        {
+            BrokerTelemetry.SetError(activity, ex);
+            SendErrorResponse(requestContext, 400, ex.Message, "com.microsoft:entity-disabled");
+        }
         catch (Exception ex)
         {
             Log.LogError(ex, "MGMT exception handling operation={Operation}", operation);
+            BrokerTelemetry.SetError(activity, ex);
+            // Answer rather than leave the client waiting out its whole operation timeout.
+            try
+            {
+                SendErrorResponse(requestContext, 500, ex.Message, errorCondition: "amqp:internal-error");
+            }
+            catch (Exception replyError)
+            {
+                Log.LogDebug(replyError, "MGMT could not send the error reply for operation={Operation}", operation);
+            }
         }
     }
+
+    /// <summary>Session ids of the messages scheduled on the scoped queue, which count as its sessions' messages.</summary>
+    private IEnumerable<string> ScheduledSessionIds(NamespaceContext ns, QueueEntity? queue)
+    {
+        if (_scheduledProcessor is null || queue is null)
+            return [];
+        var owner = queue.DeadLetterParent ?? queue;
+        return _scheduledProcessor.GetScheduledForEntity(ns.Name, owner.Name, 0)
+            .Select(m => m.SessionId)
+            .OfType<string>();
+    }
+
+    /// <summary>
+    /// Starts the span for a $management request, named after the operation without its
+    /// <c>com.microsoft:</c> prefix (<c>renew_lock</c>, <c>peek_message</c>, ...) and the entity
+    /// the management link belongs to.
+    /// </summary>
+    private Activity? StartActivity(RequestContext requestContext, string? operation)
+    {
+        if (!BrokerTelemetry.Source.HasListeners())
+            return null;
+
+        var name = (operation ?? "unknown").Replace("com.microsoft:", "", StringComparison.Ordinal).Replace('-', '_');
+        return BrokerTelemetry.StartOperationActivity(
+            name, OperationType(name), _scopedAddress ?? "$management", ResolveNamespace(requestContext).Name);
+    }
+
+    // The semantic conventions' operation types, where one fits.
+    private static string? OperationType(string operation) => operation switch
+    {
+        "schedule_message" => "send",
+        "receive_by_sequence_number" => "receive",
+        "update_disposition" => "settle",
+        _ => null,
+    };
 
     private void HandleScheduleMessage(RequestContext requestContext)
     {
         var sequenceNumbers = new List<long>();
+        // Counted as sent once the whole request has succeeded: a failure cancels them all.
+        var scheduledTo = new List<TelemetryEntity>();
 
         if (_scheduledProcessor is not null && requestContext.Message.Body is Map scheduleBody)
         {
@@ -209,21 +273,27 @@ public class ManagementLinkEndpoint : IRequestProcessor
                         long seqNo;
                         try
                         {
+                            ThrowIfSendDisabled(scheduleContext, address);
                             seqNo = _scheduledProcessor.Schedule(address, brokered, scheduleContext);
                         }
-                        catch (SessionRequiredException ex)
+                        catch (Exception ex) when (ex is SessionRequiredException or EntityDisabledException)
                         {
                             // The request fails as a whole, so undo the messages already scheduled from it.
                             foreach (var scheduled in sequenceNumbers)
                                 _scheduledProcessor.CancelScheduled(scheduled, scheduleContext);
-                            SendErrorResponse(requestContext, 400, ex.Message, "amqp:not-allowed");
+                            SendErrorResponse(requestContext, 400, ex.Message,
+                                ex is EntityDisabledException ? "com.microsoft:entity-disabled" : "amqp:not-allowed");
                             return;
                         }
                         sequenceNumbers.Add(seqNo);
+                        scheduledTo.Add(new TelemetryEntity(scheduleContext.Name, address));
                     }
                 }
             }
         }
+
+        foreach (var entity in scheduledTo)
+            BrokerTelemetry.Count(BrokerTelemetry.MessagesSent, entity);
 
         // Return the sequence numbers as the response.
         // AMQPNetLite's WriteArray has a bug where encoding an empty long[] produces
@@ -248,6 +318,25 @@ public class ManagementLinkEndpoint : IRequestProcessor
         AmqpIdentifiers.CompleteRequest(requestContext, response);
     }
 
+    /// <summary>Renews the lock if this entity holds it; refused while the entity does not allow receives.</summary>
+    private static DateTimeOffset? RenewIn(QueueEntity queue, string lockToken)
+    {
+        var expiry = queue.RenewLock(lockToken);
+        if (expiry.HasValue)
+            queue.ThrowIfReceiveDisabled();
+        return expiry;
+    }
+
+    /// <summary>Scheduling counts as a send: refused while the target queue or topic does not allow sends.</summary>
+    private static void ThrowIfSendDisabled(NamespaceContext ns, string address)
+    {
+        var (queue, topic) = ns.ResolveSendTarget(address);
+        if (queue?.IsSendDisabled == true)
+            throw new EntityDisabledException($"Messaging entity '{ns.Name}:Queue:{queue.Name}' is currently disabled.");
+        if (topic?.IsSendDisabled == true)
+            throw new EntityDisabledException($"Messaging entity '{ns.Name}:Topic:{topic.Name}' is currently disabled.");
+    }
+
     private void HandleRenewLock(RequestContext requestContext)
     {
         var expirations = new List<DateTime>();
@@ -268,11 +357,11 @@ public class ManagementLinkEndpoint : IRequestProcessor
                 // Scan all queues in the namespace for the lock token
                 foreach (var queue in _context.GetQueues())
                 {
-                    newExpiry = queue.RenewLock(lockToken);
+                    newExpiry = RenewIn(queue, lockToken);
                     if (newExpiry.HasValue) break;
 
                     // Also check the queue's DLQ
-                    newExpiry = queue.DeadLetterQueue.RenewLock(lockToken);
+                    newExpiry = RenewIn(queue.DeadLetterQueue, lockToken);
                     if (newExpiry.HasValue) break;
                 }
 
@@ -283,7 +372,7 @@ public class ManagementLinkEndpoint : IRequestProcessor
                     {
                         foreach (var sub in topic.GetSubscriptions())
                         {
-                            newExpiry = sub.Queue.RenewLock(lockToken);
+                            newExpiry = RenewIn(sub.Queue, lockToken);
                             if (newExpiry.HasValue) break;
                         }
                         if (newExpiry.HasValue) break;
@@ -546,6 +635,9 @@ public class ManagementLinkEndpoint : IRequestProcessor
             return;
         }
 
+        // Browsing works whatever the entity's status (real Service Bus answers peek-message on a Disabled queue);
+        // clients that attach a receive link before peeking (Python) are refused at the attach.
+
         long fromSeq = 0;
         int messageCount = 1;
         string? sessionFilter = null;
@@ -639,6 +731,8 @@ public class ManagementLinkEndpoint : IRequestProcessor
             return;
         }
 
+        queue.ThrowIfReceiveDisabled();
+
         long[] sequenceNumbers = [];
         if (requestContext.Message.Body is Map body
             && TryGetMapValue(body, "sequence-numbers", out var seqObj))
@@ -675,10 +769,12 @@ public class ManagementLinkEndpoint : IRequestProcessor
             var encoded = amqpMessage.Encode();
             var bytes = new byte[encoded.Length];
             Array.Copy(encoded.Buffer, encoded.Offset, bytes, 0, encoded.Length);
-            messageList.Add(new Map
-            {
-                { "message", bytes }
-            });
+            // The SDK reads the lock token from beside the message, not from inside it; without
+            // it the message counts as peeked and can't be settled.
+            var entry = new Map { { "message", bytes } };
+            if (Guid.TryParse(brokered.LockToken, out var lockToken))
+                entry["lock-token"] = lockToken;
+            messageList.Add(entry);
         }
 
         var responseBody = new Map
@@ -712,6 +808,8 @@ public class ManagementLinkEndpoint : IRequestProcessor
             return;
         }
 
+        queue.ThrowIfReceiveDisabled();
+
         Guid[] lockTokens = [];
         string dispositionStatus = "completed";
         Map? propertiesToModify = null;
@@ -743,6 +841,25 @@ public class ManagementLinkEndpoint : IRequestProcessor
             }
         }
 
+        // A lost lock (expired, or the token is unknown because the message was already settled)
+        // is refused with 410 Gone and message-lock-lost, or session-lock-lost on a session queue,
+        // as on real Service Bus; an abandon is accepted even then.
+        try
+        {
+            ApplyDispositions(queue, lockTokens, dispositionStatus, propsDict, deadLetterReason, deadLetterDescription);
+        }
+        catch (MessageLockLostException ex)
+        {
+            SendErrorResponse(requestContext, 410, ex.Message, errorCondition: ex.ErrorCondition);
+            return;
+        }
+
+        ReplyOk(requestContext);
+    }
+
+    private static void ApplyDispositions(QueueEntity queue, Guid[] lockTokens, string dispositionStatus,
+        Dictionary<string, object>? propsDict, string? deadLetterReason, string? deadLetterDescription)
+    {
         foreach (var token in lockTokens)
         {
             var lockTokenStr = token.ToString();
@@ -764,8 +881,6 @@ public class ManagementLinkEndpoint : IRequestProcessor
                     break;
             }
         }
-
-        ReplyOk(requestContext);
     }
 
     /// <summary>

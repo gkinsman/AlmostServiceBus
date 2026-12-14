@@ -4,6 +4,187 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/), and this project follows
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+## [0.10.0] - 2026-12-14
+
+### Added
+- **OpenTelemetry.** The broker emits traces and metrics through an
+  `ActivitySource` and a `Meter` named `AlmostServiceBus`, using only
+  `System.Diagnostics`, and costs next to nothing while nothing listens.
+  Spans cover send, topic fan-out, deliver, settle, `$management` and HTTP
+  management operations, and transactions, following the OpenTelemetry
+  messaging conventions. Refused operations (a lost lock, a disabled
+  entity) end their span with an error. Spans are parented on the message's
+  `Diagnostic-Id` (or `traceparent`), so they appear inside the client's
+  trace. Metrics
+  count messages sent, delivered, completed, abandoned, released, deferred,
+  dead-lettered (by cause) and expired, open connections and links, and
+  report queue depth per entity. Under Aspire the emulator exports to the
+  dashboard with nothing to configure. The Host exports over OTLP when
+  `OTEL_EXPORTER_OTLP_ENDPOINT` or the new `--OtlpEndpoint` is set.
+  See [docs/opentelemetry.md](docs/opentelemetry.md). (#251)
+- **Metrics page in the dashboard.** A *Metrics* entry beside the namespace
+  selector (`#/metrics`) charts the last five minutes across all namespaces:
+  messages sent, delivered, completed, abandoned and dead-lettered per second;
+  active, scheduled and dead-letter messages; and open connections and links.
+  Hover a chart (or focus it and use the arrow keys) for a crosshair and the
+  exact values at that moment, and click a legend entry to hide a series.
+  Compact tiles above the charts give the current values, and a table below
+  breaks them down by namespace. Clicking a row drills into that namespace's
+  own charts (`#/metrics/<namespace>`), with a link back to all namespaces and
+  a smaller link to its entities; connections aren't tied to a namespace, so
+  that view shows links only. The emulator samples these figures every
+  2 seconds and keeps five minutes of history, so the charts are full the
+  moment the page opens, even after a reload. The page reads the new
+  `GET /api/dashboard/metrics` (with `?since=` for only the newer samples and
+  `?namespace=` for one namespace's history), which takes its numbers from
+  the broker's own `Meter` in-process; `GET /api/dashboard/diagnostics` now
+  includes the current figures under `broker`. (#251)
+- **AMQP over WebSockets.** Clients using the WebSocket transport
+  (`ServiceBusTransportType.AmqpWebSockets` in .NET) now connect. With
+  `UseDevelopmentEmulator=true` the SDKs dial
+  `ws://<host>:<port>/$servicebus/websocket/` on the emulator's normal public
+  port (5672). The multiplexer accepts that upgrade itself and treats the
+  WebSocket payload as a plain AMQP connection, so there is no extra port and
+  everything that works over TCP works over WebSockets. Keep the port in the
+  connection string's `Endpoint`, or WebSocket clients dial port 80. The .NET
+  SDK works as is. Python needs `custom_endpoint_address`, and Node.js needs a
+  WebSocket constructor that dials `ws://` (see the README). The Java SDK
+  always uses TLS for WebSockets, so it can't connect this way. (#248)
+- **Entity status.** Queues, topics and subscriptions take a `Status` of
+  `Active`, `Disabled`, `SendDisabled` or `ReceiveDisabled`, set through
+  `ServiceBusAdministrationClient` (the Atom XML `Status` element) or the
+  entities' `Status` property in code. It is enforced as a real namespace
+  does, with `com.microsoft:entity-disabled` (`MessagingEntityDisabled` in the
+  SDKs): sends and scheduling are refused on a `Disabled`/`SendDisabled`
+  queue or topic; receives, session accepts, settlement and lock renewal on a
+  `Disabled`/`ReceiveDisabled` queue (and its dead-letter queue) or
+  subscription. Links are refused at attach, an open sender's next transfer
+  is rejected, and an open receiver is detached as soon as its entity stops
+  allowing receives. A disabled topic also disables its subscriptions'
+  receives and reports them as `Disabled`. A disabled subscription still
+  takes its copy of every publish, and peeking over `$management` works in
+  any status. Auto-forwarding into a `Disabled` or `SendDisabled` target
+  dead-letters the message on the source. Azure refuses `ReceiveDisabled` on
+  a topic and `SendDisabled` on a subscription, and so does the emulator. (#252)
+- **Session listing.** The `$management` operation
+  `com.microsoft:get-message-sessions`, behind .NET's
+  `ServiceBusClient.GetMessageSessionsAsync`, Node's `listMessageSessions`,
+  Java's `listSessions` and Python's `list_queue_sessions` /
+  `list_subscription_sessions`. It lists sessions with state, then sessions
+  with any message (available, locked, deferred or scheduled), in the order a
+  real namespace does, and with a "state updated after" time only the
+  sessions whose state was set since. Paging, the 204 end-of-list reply and
+  the error replies match Azure's. (#252)
+
+### Changed
+Lock deadlines now follow a real namespace, checked by new conformance tests
+that run against both the emulator and Azure Service Bus. Like 0.7.0 and
+0.9.0, this can surface errors that used to be hidden.
+
+- **Settling a message whose lock has run out fails at once.** Complete,
+  dead-letter and defer refuse an expired lock with `MessageLockLost`, on the
+  receive link and through `$management`, even before the lock sweep has
+  reclaimed the message, and the message goes straight back to the queue.
+  Previously only a link complete checked the deadline. An abandon is still
+  accepted after expiry, as Azure accepts it. (#250)
+- **Unknown or already-settled lock tokens fail with `MessageLockLost`.**
+  Completing, dead-lettering or deferring a lock token the queue doesn't hold
+  (settled twice, or already settled through `$management`) used to succeed
+  silently. (#250)
+- **A session receiver whose session lock runs out is detached** with
+  `com.microsoft:session-lock-lost`. The .NET SDK then treats the receiver as
+  closed, and receive, settle and renew throw `ObjectDisposedException`. A
+  settle through `$management` gets `SessionLockLost`, abandon included.
+  Previously the receiver kept working on a lock it no longer held. (#250)
+- **Transactions check the lock when the settle arrives, not at commit.** A
+  transactional settle against an expired lock fails with `MessageLockLost`,
+  and the transaction's commit then fails too. A settle accepted while the lock
+  held now commits even if the lock runs out before the commit; it used to be
+  rolled back. (#250)
+- **Dependency updates.** Test only: the NServiceBus transport submodule
+  (#253). No behaviour changes.
+
+### Fixed
+- **Running tests on Windows no longer asks for admin rights.** The internal
+  AMQP listener bound every network interface (AMQPNetLite treats the host
+  name `localhost` as "listen everywhere"), so Windows Firewall raised a
+  UAC prompt each time a newly built test binary or Host started. It now
+  binds loopback outside a container. (#249)
+- **No more 2-second connect delay on Windows.** When the public port (and
+  5300) is bound to loopback, the emulator now listens on `::1` as well as
+  `127.0.0.1`, as the dashboard and HTTPS admin listeners already did. Before,
+  every client connecting to `localhost` first tried `::1` and waited about
+  2 seconds for Windows to refuse. The Python SDK's WebSocket transport, which
+  gives the connect 1 second, could not reach `localhost` at all. (#248)
+- **Renewing a lock always moves `LockedUntil` forward.** Message and session
+  locks renewed within the same millisecond used to report the same expiry.
+  Expiries now carry the millisecond precision clients see. (#250)
+- **`$management` settles get a reply when the lock is lost.** An
+  `update-disposition` against a lost lock threw inside the handler and never
+  answered, so the client waited out its whole timeout. It now answers 410
+  with `message-lock-lost` (`session-lock-lost` on a session queue). Any other
+  failure in a management operation now gets a 500 reply instead of silence. (#250)
+- **Deferred messages fetched by sequence number can be settled.** The reply
+  lacked the lock token, so the .NET SDK treated the message as peeked and
+  refused to settle it. Completing a deferred message now also removes it, and
+  abandoning it or letting its lock expire leaves it deferred instead of
+  returning it to the active queue. (#250)
+- **A session's messages keep their order after a lost lock.** A message
+  reclaimed from an expired or closed session receiver went back after a
+  one-second delay, so the session's next message could be delivered first. (#250)
+- **A receiver closing after its session lock expired no longer releases the
+  lock that another receiver has since taken.** (#250)
+- **Accepting a named session that has no messages yet succeeds at once.** It
+  used to wait for a message and time out, so a client could not set state on
+  a new session; real Service Bus locks the empty session straight away. (#252)
+
+## [0.9.0] - 2026-12-12
+
+### Changed
+This brings the emulator closer to a real namespace, but it can surface an
+error that used to be hidden.
+
+- **Sends over 256 KB are rejected.** The broker advertised a 262,144-byte
+  `max-message-size` but never checked it, so an oversized message was stored
+  and delivered. Like Standard-tier Service Bus, it now measures the encoded
+  transfer and refuses anything over the limit with
+  `amqp:link:message-size-exceeded`; the link stays attached, so later sends
+  on it still work. The .NET SDK already checked the limit itself, so this
+  affects clients that don't: the Python SDK's single-message send (now
+  `MessageSizeExceededError`) and raw AMQP clients. Keep payloads under
+  256 KB, as you must against Azure. (#226, #232)
+- **Dependency updates.** System.Security.Cryptography.Pkcs 10.0.16 (#244) and
+  the dashboard's frontend packages: vue 3.5.47, vite 8.4.2, vue-tsc 3.4.1,
+  @vitejs/plugin-vue 6.1.0 (#221, #223, #229, #237, #238, #240, #242, #243).
+  Test, sample and CI only: test SDKs, the NServiceBus transport submodule,
+  client smoke-test packages, GitHub Actions and the OrderFlowDemo sample
+  (#124, #206, #219, #220, #222, #224, #225, #227, #228, #239, #241, #245).
+  No behaviour changes.
+
+### Fixed
+- **A message sent right at the limit is delivered.** Links the broker sends on
+  now advertise 1 MB, as Azure's do. A message sent at about 256 KB grows once
+  the broker adds its annotations, and the .NET SDK refused it on delivery, so
+  it was accepted but never received. (#232)
+- **Python clients no longer hang on a rejected send.** Every sender-link
+  rejection now carries an empty `info` map, as Azure's do; pyamqp reads it by
+  position and hung without it. This also affected the existing rejection for
+  a missing `SessionId` on a session queue. (#232)
+- **A completed message no longer peeks as active.** A receiver could take and
+  complete a message before the send that enqueued it had listed it for peeks;
+  the late listing then put it back, so peek showed the settled message as
+  active forever, and a test waiting for an empty queue never saw one. Sends
+  now list a message before handing it to receivers, on plain and session
+  queues alike, which also stops the active count dipping below zero meanwhile.
+  Contributed by @jvalkeejarvi (#246).
+
+### Added
+- **The OrderFlowDemo sample exports OpenTelemetry** tracing, metrics and
+  structured logs to the Aspire dashboard, uses the Aspire 17 project style,
+  and is now built in CI (#230, #233, #235).
+
 ## [0.8.2] - 2026-11-18
 
 ### Fixed

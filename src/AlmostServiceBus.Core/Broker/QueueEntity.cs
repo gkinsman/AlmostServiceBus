@@ -1,8 +1,10 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
 using AlmostServiceBus.Core.Amqp;
+using AlmostServiceBus.Core.Diagnostics;
 using Microsoft.Extensions.Logging;
 
 namespace AlmostServiceBus.Core.Broker;
@@ -39,11 +41,15 @@ public sealed class QueueEntity : IDisposable
     private readonly ConcurrentDictionary<long, BrokeredMessage> _deferredBySequence = new();
     private readonly DuplicateDetectionHistory _duplicateHistory = new();
     /// <summary>
-    /// Lock tokens removed by <see cref="SweepExpiredLocks"/>. When a consumer calls
-    /// <see cref="Complete"/> after the sweep already re-enqueued the message, we need
-    /// to throw <see cref="MessageLockLostException"/> instead of silently returning.
+    /// Lock tokens with a settlement buffered in an open transaction. Real Service Bus checks the
+    /// lock when the transactional disposition arrives and then holds the message for the
+    /// transaction: a commit after the lock would have run out still applies, so the sweep and
+    /// the settle-time expiry check leave these alone. A hold lapses after
+    /// <see cref="TransactionTimeout"/> (Service Bus aborts a transaction after two minutes), so
+    /// a client that vanishes mid-transaction can't pin a message forever.
     /// </summary>
-    private readonly ConcurrentDictionary<string, byte> _sweptLockTokens = new();
+    private readonly ConcurrentDictionary<string, DateTimeOffset> _transactionHolds = new();
+    internal static readonly TimeSpan TransactionTimeout = TimeSpan.FromMinutes(2);
     private readonly bool _isDeadLetterQueue;
     private QueueEntity? _deadLetterQueue;
     private QueueEntity? _deadLetterParent;
@@ -57,6 +63,8 @@ public sealed class QueueEntity : IDisposable
     private MessageEventBus? _eventBus;
     private string? _namespaceName;
     private string? _entityName;
+    private string? _telemetryTopic;
+    private string? _telemetrySubscription;
     private Timer? _lockExpiryTimer;
 
     public QueueEntity(string name, bool isDeadLetterQueue = false)
@@ -108,7 +116,7 @@ public sealed class QueueEntity : IDisposable
         {
             if (!RequiresSession) return null;
             if (_sessionManager is not null) return _sessionManager;
-            var sm = new SessionManager(LockDuration);
+            var sm = new SessionManager(LockDuration) { TimeProvider = TimeProvider };
             Interlocked.CompareExchange(ref _sessionManager, sm, null);
             return _sessionManager;
         }
@@ -149,6 +157,85 @@ public sealed class QueueEntity : IDisposable
     public TimeSpan DuplicateDetectionHistoryTimeWindow { get; set; } = TimeSpan.FromMinutes(10);
 
     public string? UserMetadata { get; set; }
+
+    private volatile EntityStatus _status;
+
+    /// <summary>
+    /// The entity's own status: the queue's, or for a subscription's queue the subscription's. Changing it
+    /// closes receivers it now refuses (see <see cref="StatusChanged"/>). A dead-letter queue follows its parent.
+    /// </summary>
+    public EntityStatus Status
+    {
+        get => _deadLetterParent?.Status ?? _status;
+        set
+        {
+            if (_status == value)
+                return;
+            _status = value;
+            NotifyStatusChanged();
+        }
+    }
+
+    /// <summary>The topic a subscription's queue belongs to; its <c>Disabled</c> status disables the subscription too.</summary>
+    internal TopicEntity? Topic { get; set; }
+
+    /// <summary>The queue whose dead-letter queue this is, or null.</summary>
+    internal QueueEntity? DeadLetterParent => _deadLetterParent;
+
+    /// <summary>Whether a subscription's queue (or its dead-letter queue).</summary>
+    internal bool IsSubscription => (DeadLetterParent ?? this).Topic is not null;
+
+    /// <summary>Real Service Bus refuses sends to a queue that is <c>Disabled</c> or <c>SendDisabled</c>.</summary>
+    public bool IsSendDisabled => _deadLetterParent is null && _status.BlocksSend();
+
+    /// <summary>
+    /// Receives (and settlement, lock renewal, browsing a queue) are refused when the entity is <c>Disabled</c> or
+    /// <c>ReceiveDisabled</c>, when its parent is (for a dead-letter queue), or when a subscription's topic is <c>Disabled</c>.
+    /// </summary>
+    public bool IsReceiveDisabled =>
+        _deadLetterParent is { } parent
+            ? parent.IsReceiveDisabled
+            : _status.BlocksReceive() || Topic?.Status == EntityStatus.Disabled;
+
+    /// <summary>Raised when this entity's effective status may have changed (its own, its parent's or its topic's).</summary>
+    internal event Action? StatusChanged;
+
+    internal void NotifyStatusChanged()
+    {
+        StatusChanged?.Invoke();
+        _deadLetterQueue?.NotifyStatusChanged();
+    }
+
+    /// <summary>
+    /// The entity's name as Service Bus writes it in errors raised on an open link or a management request:
+    /// <c>{namespace}:Queue:{queue}</c> or <c>{namespace}:Topic:{topic}|{subscription}</c>.
+    /// </summary>
+    internal string TrackingName
+    {
+        get
+        {
+            var owner = DeadLetterParent ?? this;
+            var ns = owner._namespace?.Name ?? owner._namespaceName ?? "default";
+            const string separator = "/Subscriptions/";
+            var at = owner.Name.LastIndexOf(separator, StringComparison.OrdinalIgnoreCase);
+            return owner.Topic is not null && at > 0
+                ? $"{ns}:Topic:{owner.Name[..at]}|{owner.Name[(at + separator.Length)..]}"
+                : $"{ns}:Queue:{owner.Name}";
+        }
+    }
+
+    /// <summary>Azure's text for a refused receive-side operation on an open link or a management request.</summary>
+    internal string ReceiveDisabledMessage =>
+        (DeadLetterParent ?? this)._status == EntityStatus.ReceiveDisabled
+            ? $"Messaging entity '{TrackingName}' is currently disabled for Receive operations."
+            : $"Messaging entity '{TrackingName}' is currently disabled.";
+
+    /// <summary>Throws <see cref="EntityDisabledException"/> when receive-side operations are refused.</summary>
+    internal void ThrowIfReceiveDisabled()
+    {
+        if (IsReceiveDisabled)
+            throw new EntityDisabledException(ReceiveDisabledMessage);
+    }
 
     /// <summary>
     /// Approximate count of messages currently in the queue.
@@ -192,6 +279,27 @@ public sealed class QueueEntity : IDisposable
         _namespaceName = namespaceName;
         _entityName = entityName;
     }
+
+    /// <summary>Makes a subscription's queue report its topic and subscription in telemetry.</summary>
+    internal void SetTelemetryIdentity(string topicName, string subscriptionName)
+    {
+        _telemetryTopic = topicName;
+        _telemetrySubscription = subscriptionName;
+    }
+
+    /// <summary>
+    /// How this queue names itself in spans and metrics. A dead-letter queue has no namespace of
+    /// its own, so it reports its parent's.
+    /// </summary>
+    internal TelemetryEntity TelemetryEntity =>
+        new((_namespace ?? _deadLetterParent?._namespace)?.Name ?? _namespaceName ?? _deadLetterParent?._namespaceName,
+            _telemetryTopic ?? Name, _telemetrySubscription);
+
+    /// <summary>Messages deferred on this queue and not yet received by sequence number.</summary>
+    internal int DeferredMessageCount => _deferredBySequence.Count;
+
+    /// <summary>The dead-letter queue if it has been created; unlike <see cref="DeadLetterQueue"/>, never creates it.</summary>
+    internal QueueEntity? ExistingDeadLetterQueue => _isDeadLetterQueue ? null : _deadLetterQueue;
 
     /// <summary>
     /// The dead-letter queue for this entity. Created lazily.
@@ -241,11 +349,13 @@ public sealed class QueueEntity : IDisposable
             if (message.SequenceNumber == 0)
                 message.SequenceNumber = Interlocked.Increment(ref _sequenceNumber);
 
-            message.MarkAvailable(this);
-            Sessions!.Enqueue(message);
-            // Also track in _allMessages for dashboard peek
+            // Add the message to _allMessages before handing it to receivers. A receiver can complete
+            // it right away, and completing removes it from _allMessages; if it were added after,
+            // it would stay there and peek as an active message forever.
             _allMessages[message.LockToken!] = message;
             Interlocked.Increment(ref _messageCount);
+            message.MarkAvailable(this);
+            Sessions!.Enqueue(message);
             Interlocked.Increment(ref _totalMessageCount);
             PublishEnqueued(message);
             return;
@@ -263,10 +373,11 @@ public sealed class QueueEntity : IDisposable
         // to 0, so messages arriving via topic subscription forwarding need a fresh one.
         if (message.SequenceNumber == 0)
             message.SequenceNumber = Interlocked.Increment(ref _sequenceNumber);
-        message.MarkAvailable(this);
-        _channel.Writer.TryWrite(message);
+        // Add to _allMessages before writing to the channel, for the same reason as with sessions above.
         _allMessages[message.LockToken!] = message;
         Interlocked.Increment(ref _messageCount);
+        message.MarkAvailable(this);
+        _channel.Writer.TryWrite(message);
         Interlocked.Increment(ref _totalMessageCount);
         PublishEnqueued(message);
     }
@@ -321,6 +432,7 @@ public sealed class QueueEntity : IDisposable
             MessageEventType.DeadLettered, _namespaceName ?? "", _entityName ?? "",
             message.MessageId, message.SequenceNumber, message.ContentType,
             null, null, DateTimeOffset.UtcNow));
+        RecordDeadLettered(message, DeadLetterCause.OnArrival);
 
         DeadLetterQueue.Enqueue(message);
     }
@@ -462,12 +574,13 @@ public sealed class QueueEntity : IDisposable
 
         if (DeadLetteringOnMessageExpiration)
         {
-            MoveToDeadLetterQueue(lockToken, message, ExpiredDeadLetterReason, ExpiredDeadLetterDescription);
+            MoveToDeadLetterQueue(lockToken, message, ExpiredDeadLetterReason, ExpiredDeadLetterDescription, DeadLetterCause.Expired);
             return;
         }
 
         RecordSettled(lockToken, message, MessageState.Expired);
         Interlocked.Increment(ref _expiredCount);
+        BrokerTelemetry.Count(BrokerTelemetry.MessagesExpired, TelemetryEntity);
         _eventBus?.Publish(new MessageEvent(
             MessageEventType.Expired, _namespaceName ?? "", _entityName ?? "",
             message.MessageId, message.SequenceNumber, message.ContentType,
@@ -522,7 +635,7 @@ public sealed class QueueEntity : IDisposable
     {
         Interlocked.Decrement(ref _messageCount);
         message.IncrementDeliveryCount();
-        message.LockedUntil = DateTimeOffset.UtcNow.Add(LockDuration);
+        message.LockedUntil = LockDeadline.Next(message.LockedUntil, LockDuration);
         TrackPending(message);
     }
 
@@ -568,49 +681,116 @@ public sealed class QueueEntity : IDisposable
 
     /// <summary>
     /// Returns whether a settlement against <paramref name="lockToken"/> would currently
-    /// succeed: the message is still pending and its lock has neither expired nor been swept.
-    /// Used as a transaction prepare-check so a commit doesn't silently drop a settlement
-    /// whose lock was lost. For session queues the session lock governs lifetime, so an
-    /// individual message lock is treated as valid while it is still pending.
+    /// succeed: the message is still pending and its lock (for a session queue, its session's
+    /// lock) has not expired, or a transaction holds it.
     /// </summary>
-    public bool IsLockValid(string lockToken)
+    public bool IsLockValid(string lockToken) =>
+        _pending.TryGetValue(lockToken, out var message)
+        && (IsHeldForTransaction(lockToken) || !IsLockExpired(message));
+
+    /// <summary>
+    /// Checks the lock for a settlement buffered in a transaction and, if it holds, keeps the
+    /// message for the transaction until <see cref="ReleaseTransactionHold"/>: the sweep leaves it
+    /// alone and the eventual settlement ignores the lock's expiry. Real Service Bus checks the
+    /// lock when the transactional disposition arrives, not at commit.
+    /// </summary>
+    public bool TryHoldForTransaction(string lockToken)
     {
-        if (_sweptLockTokens.ContainsKey(lockToken))
-            return false;
-        if (!_pending.TryGetValue(lockToken, out var message))
-            return false;
-        if (RequiresSession)
+        // Hold first, then check, so a concurrent sweep either sees the hold or we see the sweep.
+        _transactionHolds[lockToken] = DateTimeOffset.UtcNow;
+        if (_pending.TryGetValue(lockToken, out var message) && !IsLockExpired(message))
             return true;
-        return message.LockedUntil == default || DateTimeOffset.UtcNow <= message.LockedUntil;
+        _transactionHolds.TryRemove(lockToken, out _);
+        return false;
+    }
+
+    public void ReleaseTransactionHold(string lockToken) => _transactionHolds.TryRemove(lockToken, out _);
+
+    private bool IsHeldForTransaction(string lockToken)
+    {
+        if (!_transactionHolds.TryGetValue(lockToken, out var since))
+            return false;
+        if (DateTimeOffset.UtcNow - since < TransactionTimeout)
+            return true;
+        _transactionHolds.TryRemove(lockToken, out _);
+        return false;
+    }
+
+    /// <summary>
+    /// Whether a pending message's lock has run out. On a session queue the session lock governs
+    /// every message in the session, as on real Service Bus.
+    /// </summary>
+    private bool IsLockExpired(BrokeredMessage message)
+    {
+        if (RequiresSession)
+            return message.SessionId is null || Sessions?.IsSessionLocked(message.SessionId) != true;
+        return message.LockedUntil != default && DateTimeOffset.UtcNow > message.LockedUntil;
+    }
+
+    private MessageLockLostException LockLost(string lockToken) =>
+        RequiresSession ? new SessionLockLostException(lockToken) : new MessageLockLostException(lockToken);
+
+    /// <summary>
+    /// Takes a pending message for settlement. Real Service Bus refuses to complete, dead-letter
+    /// or defer a message whose lock has expired or that it doesn't know (already settled, or
+    /// lock token never issued), with message-lock-lost (session-lock-lost on a session queue).
+    /// An expired message goes straight back to the queue — no need to wait for the sweep.
+    /// An abandon is <paramref name="lenient"/>: Azure accepts it after the lock has run out,
+    /// since the message is going back to the queue either way, so it returns null instead.
+    /// Not on a session queue, though: there a lost session lock refuses every settlement.
+    /// </summary>
+    /// <param name="disposition">The settlement, for the span of a refused one.</param>
+    private BrokeredMessage? TakeForSettlement(string disposition, string lockToken, bool lenient = false)
+    {
+        lenient &= !RequiresSession;
+        if (!_pending.TryRemove(lockToken, out var message))
+            return lenient ? null : throw Refused(disposition, lockToken, null);
+
+        if (!IsHeldForTransaction(lockToken) && IsLockExpired(message))
+        {
+            ReEnqueueExpired(lockToken, message);
+            return lenient ? null : throw Refused(disposition, lockToken, message);
+        }
+
+        return message;
+    }
+
+    /// <summary>
+    /// A refused settlement still gets its settle span, failed with the lock-lost error the
+    /// client receives (and parented on the message's trace when the message is known).
+    /// </summary>
+    private MessageLockLostException Refused(string disposition, string lockToken, BrokeredMessage? message)
+    {
+        var error = LockLost(lockToken);
+        using var activity = StartSettleActivity(disposition, message);
+        BrokerTelemetry.SetError(activity, error);
+        return error;
+    }
+
+    /// <summary>
+    /// A deferred message (fetched by sequence number) that is settled for good leaves the
+    /// deferred set; it used to linger there and stay receivable after being completed.
+    /// </summary>
+    private void LeaveDeferred(BrokeredMessage message)
+    {
+        if (message.State == MessageState.Deferred)
+            _deferredBySequence.TryRemove(message.SequenceNumber, out _);
     }
 
     /// <summary>
     /// Completes a message, removing it from the pending dictionary.
-    /// Throws <see cref="MessageLockLostException"/> if the lock has expired.
+    /// Throws <see cref="MessageLockLostException"/> (<see cref="SessionLockLostException"/> on a
+    /// session queue) if the lock has expired or the lock token is unknown.
     /// </summary>
     public void Complete(string lockToken)
     {
-        if (!_pending.TryRemove(lockToken, out var message))
-        {
-            // If the sweep already re-enqueued this message, the consumer's lock
-            // has expired — signal the error so the client can handle redelivery.
-            if (_sweptLockTokens.TryRemove(lockToken, out _))
-                throw new MessageLockLostException(lockToken);
-            return;
-        }
-
-        // Enforce lock expiry — if the lock has expired, re-enqueue the message
-        // and throw so the AMQP layer can reject the disposition.
-        // For session-enabled queues, the session lock governs message lifetime —
-        // individual message locks don't expire independently (real ASB behavior).
-        if (!RequiresSession && message.LockedUntil != default && DateTimeOffset.UtcNow > message.LockedUntil)
-        {
-            ReEnqueueExpired(lockToken, message);
-            throw new MessageLockLostException(lockToken);
-        }
+        var message = TakeForSettlement("complete", lockToken)!;
+        LeaveDeferred(message);
+        using var activity = StartSettleActivity("complete", message);
 
         RecordSettled(lockToken, message, MessageState.Consumed);
         Interlocked.Increment(ref _consumedCount);
+        BrokerTelemetry.Count(BrokerTelemetry.MessagesCompleted, TelemetryEntity);
 
         _eventBus?.Publish(new MessageEvent(
             MessageEventType.Completed, _namespaceName ?? "", _entityName ?? "",
@@ -631,12 +811,10 @@ public sealed class QueueEntity : IDisposable
     /// </summary>
     public void Abandon(string lockToken, IDictionary<string, object>? propertiesToModify)
     {
-        if (!_pending.TryRemove(lockToken, out var message))
-        {
-            if (_sweptLockTokens.TryRemove(lockToken, out _))
-                throw new MessageLockLostException(lockToken);
+        if (TakeForSettlement("abandon", lockToken, lenient: true) is not { } message)
             return;
-        }
+
+        using var activity = StartSettleActivity("abandon", message);
 
         if (propertiesToModify is not null)
         {
@@ -648,11 +826,16 @@ public sealed class QueueEntity : IDisposable
             MessageEventType.Abandoned, _namespaceName ?? "", _entityName ?? "",
             message.MessageId, message.SequenceNumber, message.ContentType,
             null, null, DateTimeOffset.UtcNow));
+        BrokerTelemetry.Count(BrokerTelemetry.MessagesAbandoned, TelemetryEntity);
+
+        // An abandoned deferred message stays deferred, fetchable by sequence number.
+        if (message.State == MessageState.Deferred)
+            return;
 
         if (message.DeliveryCount >= MaxDeliveryCount)
         {
             MoveToDeadLetterQueue(lockToken, message, "MaxDeliveryCountExceeded",
-                $"Message could not be consumed after {MaxDeliveryCount} delivery attempts.");
+                $"Message could not be consumed after {MaxDeliveryCount} delivery attempts.", DeadLetterCause.MaxDeliveryCount);
         }
         else
         {
@@ -683,19 +866,19 @@ public sealed class QueueEntity : IDisposable
     /// </remarks>
     public void Release(string lockToken)
     {
-        if (!_pending.TryRemove(lockToken, out var message))
-        {
-            if (_sweptLockTokens.TryRemove(lockToken, out _))
-                throw new MessageLockLostException(lockToken);
+        if (TakeForSettlement("release", lockToken, lenient: true) is not { } message)
             return;
-        }
 
+        using var activity = StartSettleActivity("release", message);
         message.DecrementDeliveryCount();
+        if (message.State == MessageState.Deferred)
+            return;
 
         _eventBus?.Publish(new MessageEvent(
             MessageEventType.Abandoned, _namespaceName ?? "", _entityName ?? "",
             message.MessageId, message.SequenceNumber, message.ContentType,
             null, null, DateTimeOffset.UtcNow));
+        BrokerTelemetry.Count(BrokerTelemetry.MessagesReleased, TelemetryEntity);
 
         _allMessages.TryRemove(lockToken, out _);
         // Fresh lock token for a distinct delivery tag, as in Abandon.
@@ -715,12 +898,8 @@ public sealed class QueueEntity : IDisposable
     /// </summary>
     public void DeadLetter(string lockToken, string? reason, string? description, IDictionary<string, object>? propertiesToModify)
     {
-        if (!_pending.TryRemove(lockToken, out var message))
-        {
-            if (_sweptLockTokens.TryRemove(lockToken, out _))
-                throw new MessageLockLostException(lockToken);
-            return;
-        }
+        var message = TakeForSettlement("dead_letter", lockToken)!;
+        LeaveDeferred(message);
 
         if (propertiesToModify is not null)
         {
@@ -738,7 +917,10 @@ public sealed class QueueEntity : IDisposable
             }
         }
 
-        MoveToDeadLetterQueue(lockToken, message, reason, description);
+        using var activity = StartSettleActivity("dead_letter", message);
+        if (reason is not null)
+            activity?.SetTag(AlmostServiceBusDiagnostics.Tags.DeadLetterReason, reason);
+        MoveToDeadLetterQueue(lockToken, message, reason, description, DeadLetterCause.Client);
     }
 
     /// <summary>
@@ -796,7 +978,7 @@ public sealed class QueueEntity : IDisposable
     /// <see cref="MessageState.Active"/> — in the dead-letter queue, or in
     /// <see cref="ForwardDeadLetteredMessagesTo"/> when that is set and can take it.
     /// </summary>
-    private void MoveToDeadLetterQueue(string lockToken, BrokeredMessage message, string? reason, string? description)
+    private void MoveToDeadLetterQueue(string lockToken, BrokeredMessage message, string? reason, string? description, string cause)
     {
         message.DeadLetterReason = reason;
         message.DeadLetterErrorDescription = description;
@@ -807,6 +989,7 @@ public sealed class QueueEntity : IDisposable
             MessageEventType.DeadLettered, _namespaceName ?? "", _entityName ?? "",
             message.MessageId, message.SequenceNumber, message.ContentType,
             null, null, DateTimeOffset.UtcNow));
+        RecordDeadLettered(message, cause);
 
         // Moving a message to the DLQ creates a new delivery in a different queue.
         // Reusing the old lock token can collide with an in-flight settlement for the
@@ -829,12 +1012,9 @@ public sealed class QueueEntity : IDisposable
     /// </summary>
     public void Defer(string lockToken, IDictionary<string, object>? propertiesToModify = null)
     {
-        if (!_pending.TryRemove(lockToken, out var message))
-        {
-            if (_sweptLockTokens.TryRemove(lockToken, out _))
-                throw new MessageLockLostException(lockToken);
-            return;
-        }
+        var message = TakeForSettlement("defer", lockToken)!;
+
+        using var activity = StartSettleActivity("defer", message);
 
         if (propertiesToModify is not null)
         {
@@ -852,6 +1032,47 @@ public sealed class QueueEntity : IDisposable
             MessageEventType.Deferred, _namespaceName ?? "", _entityName ?? "",
             message.MessageId, message.SequenceNumber, message.ContentType,
             null, null, DateTimeOffset.UtcNow));
+        BrokerTelemetry.Count(BrokerTelemetry.MessagesDeferred, TelemetryEntity);
+    }
+
+    /// <summary>
+    /// Starts the span for settling <paramref name="message"/> with <paramref name="disposition"/>
+    /// (the semantic conventions' <c>messaging.servicebus.disposition_status</c> values, plus
+    /// <c>release</c>), parented on the client's trace context on the message.
+    /// </summary>
+    private Activity? StartSettleActivity(string disposition, BrokeredMessage? message)
+    {
+        var activity = BrokerTelemetry.StartMessageActivity(disposition, "settle", ActivityKind.Server, TelemetryEntity, message);
+        activity?.SetTag(AlmostServiceBusDiagnostics.Tags.DispositionStatus, disposition);
+        return activity;
+    }
+
+    /// <summary>
+    /// Records a message delivered to a receiver: the pumps call it once the transfer is sent,
+    /// <see cref="ReceiveDeferred"/> when it hands a deferred message out.
+    /// </summary>
+    internal void RecordDelivered() => BrokerTelemetry.Count(BrokerTelemetry.MessagesDelivered, TelemetryEntity);
+
+    private void RecordDeadLettered(BrokeredMessage message, string cause)
+    {
+        BrokerTelemetry.Count(BrokerTelemetry.MessagesDeadLettered, TelemetryEntity, AlmostServiceBusDiagnostics.Tags.DeadLetterCause, cause);
+        // Only on the broker's own running span (a settle or publish): never annotate a caller's.
+        if (BrokerTelemetry.CurrentBrokerSpan is not { } activity)
+            return;
+        activity.AddEvent(new ActivityEvent("dead_lettered", tags: new ActivityTagsCollection
+        {
+            [AlmostServiceBusDiagnostics.Tags.DeadLetterCause] = cause,
+            [AlmostServiceBusDiagnostics.Tags.DeadLetterReason] = message.DeadLetterReason,
+        }));
+    }
+
+    /// <summary>Values of <see cref="AlmostServiceBusDiagnostics.Tags.DeadLetterCause"/>.</summary>
+    private static class DeadLetterCause
+    {
+        public const string Client = "client";
+        public const string MaxDeliveryCount = "max_delivery_count";
+        public const string Expired = "expired";
+        public const string OnArrival = "on_arrival";
     }
 
     /// <summary>
@@ -875,8 +1096,9 @@ public sealed class QueueEntity : IDisposable
 
         // Stamp a fresh lock token and add to pending so the consumer can settle it.
         msg.LockToken = Guid.NewGuid().ToString();
-        msg.LockedUntil = DateTimeOffset.UtcNow.Add(LockDuration);
+        msg.LockedUntil = LockDeadline.Next(msg.LockedUntil, LockDuration);
         _pending[msg.LockToken] = msg;
+        RecordDelivered();
         return msg;
     }
 
@@ -925,7 +1147,7 @@ public sealed class QueueEntity : IDisposable
         if (!_pending.TryGetValue(lockToken, out var message))
             return null;
 
-        var newExpiry = DateTimeOffset.UtcNow.Add(LockDuration);
+        var newExpiry = LockDeadline.Next(message.LockedUntil, LockDuration);
         message.LockedUntil = newExpiry;
 
         // Race check: if the sweep concurrently re-enqueued this message between
@@ -945,25 +1167,28 @@ public sealed class QueueEntity : IDisposable
 
     /// <summary>
     /// Re-enqueues a message whose lock has expired, cleaning up the old _allMessages
-    /// entry and respecting MaxDeliveryCount.
+    /// entry and respecting MaxDeliveryCount. A deferred message fetched by sequence number
+    /// simply stays deferred. The old lock token is forgotten, so a late settlement against it
+    /// fails with lock-lost.
     /// </summary>
     private void ReEnqueueExpired(string oldLockToken, BrokeredMessage message)
     {
-        // Remember this lock token was swept so Complete/Abandon can throw
-        // MessageLockLostException instead of silently returning.
-        _sweptLockTokens[oldLockToken] = 0;
+        if (message.State == MessageState.Deferred)
+            return;
 
         if (message.DeliveryCount >= MaxDeliveryCount)
         {
             MoveToDeadLetterQueue(oldLockToken, message, "MaxDeliveryCountExceeded",
-                $"Message could not be consumed after {MaxDeliveryCount} delivery attempts.");
+                $"Message could not be consumed after {MaxDeliveryCount} delivery attempts.", DeadLetterCause.MaxDeliveryCount);
         }
         else
         {
             // Remove old dashboard entry — ReEnqueue will create a new one with fresh lock token.
+            // A session message goes back at once: nobody holds the session (that is why its
+            // lock lapsed), and a delayed return would let later messages overtake it.
             _allMessages.TryRemove(oldLockToken, out _);
             message.LockToken = null;
-            ReEnqueue(message);
+            ReEnqueue(message, immediate: RequiresSession);
         }
     }
 
@@ -983,7 +1208,9 @@ public sealed class QueueEntity : IDisposable
             {
                 _allMessages.TryRemove(lockToken, out _);
                 removed.LockToken = null;
-                ReEnqueue(removed);
+                // Immediately, before the new receiver's first dequeue, so the session keeps
+                // its order: a delayed return let the session's next message overtake it.
+                ReEnqueue(removed, immediate: true);
                 reclaimed++;
             }
         }
@@ -1017,49 +1244,40 @@ public sealed class QueueEntity : IDisposable
         var sweepThreshold = now - new TimeSpan(graceTicks);
         foreach (var (lockToken, message) in _pending)
         {
-            if (message.LockedUntil != default && sweepThreshold > message.LockedUntil)
+            if (message.LockedUntil == default || sweepThreshold <= message.LockedUntil)
+                continue;
+
+            // A settlement buffered in an open transaction holds the message until discharge.
+            if (IsHeldForTransaction(lockToken))
+                continue;
+
+            // For session-enabled queues, the session lock governs message lifetime.
+            // Only sweep messages whose session lock has ALSO expired or been released.
+            // This matches real Azure Service Bus behavior where individual message
+            // locks don't expire independently while the session is locked.
+            if (RequiresSession && message.SessionId is not null
+                && Sessions?.IsSessionLocked(message.SessionId) == true)
             {
-                // For session-enabled queues, the session lock governs message lifetime.
-                // Only sweep messages whose session lock has ALSO expired or been released.
-                // This matches real Azure Service Bus behavior where individual message
-                // locks don't expire independently while the session is locked.
-                if (RequiresSession && message.SessionId is not null
-                    && Sessions?.IsSessionLocked(message.SessionId) == true)
-                {
-                    continue;
-                }
-                // Mark the lock token as swept BEFORE removing from _pending.
-                // This closes a TOCTOU window: without this, a concurrent Complete()
-                // could see the message missing from _pending (we already TryRemove'd it)
-                // AND missing from _sweptLockTokens (we haven't added it yet), causing
-                // Complete() to silently return while we re-enqueue — duplicate delivery.
-                _sweptLockTokens[lockToken] = 0;
-
-                // Atomically remove from pending — if another thread already removed it
-                // (e.g. Complete/Abandon), TryRemove returns false and we skip.
-                if (_pending.TryRemove(lockToken, out var expired))
-                {
-                    // Re-check: RenewLock may have extended LockedUntil between
-                    // the expiry check above and the TryRemove. If the lock is now
-                    // valid, put the message back — re-enqueuing a renewed message
-                    // causes duplicate delivery and permanent R-DUPE cycles in
-                    // MassTransit's ConsumerAgent tracking.
-                    if (expired.LockedUntil > DateTimeOffset.UtcNow)
-                    {
-                        _sweptLockTokens.TryRemove(lockToken, out _);
-                        _pending[lockToken] = expired;
-                        continue;
-                    }
-
-                    ReEnqueueExpired(lockToken, expired);
-                }
-                else
-                {
-                    // Another thread already removed it (Complete/Abandon succeeded).
-                    // Clean up the swept marker.
-                    _sweptLockTokens.TryRemove(lockToken, out _);
-                }
+                continue;
             }
+
+            // Atomically remove from pending — if another thread already removed it
+            // (e.g. Complete/Abandon), TryRemove returns false and we skip. A settlement that
+            // loses the race finds the token gone and fails with lock-lost.
+            if (!_pending.TryRemove(lockToken, out var expired))
+                continue;
+
+            // Re-check: RenewLock may have extended LockedUntil, or a transaction taken a hold,
+            // between the expiry check above and the TryRemove. If so, put the message back —
+            // re-enqueuing a renewed message causes duplicate delivery and permanent R-DUPE
+            // cycles in MassTransit's ConsumerAgent tracking.
+            if (expired.LockedUntil > DateTimeOffset.UtcNow || IsHeldForTransaction(lockToken))
+            {
+                _pending[lockToken] = expired;
+                continue;
+            }
+
+            ReEnqueueExpired(lockToken, expired);
         }
     }
 
@@ -1067,6 +1285,21 @@ public sealed class QueueEntity : IDisposable
     /// Returns a snapshot of messages in the queue without removing them.
     /// Active messages are shown first, then most recent consumed/dead-lettered.
     /// </summary>
+    /// <summary>
+    /// Sessions with a message in this queue that is available, locked or deferred (scheduled messages live in
+    /// the <see cref="ScheduledMessageProcessor"/>). Real Service Bus lists all of them.
+    /// </summary>
+    internal HashSet<string> LiveSessionIds()
+    {
+        var ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var message in _allMessages.Values.Concat(_deferredBySequence.Values))
+        {
+            if (!string.IsNullOrEmpty(message.SessionId))
+                ids.Add(message.SessionId);
+        }
+        return ids;
+    }
+
     public IReadOnlyList<BrokeredMessage> PeekMessages(int maxCount = 50)
     {
         // Show active messages first (by sequence number), then recent non-active ones.
@@ -1124,16 +1357,39 @@ public sealed class QueueEntity : IDisposable
 }
 
 /// <summary>
-/// Thrown when a settlement operation is attempted on a message whose lock has expired.
+/// Thrown when a settlement operation is attempted on a message whose lock has expired, or
+/// whose lock token the queue doesn't know (already settled).
 /// </summary>
-public sealed class MessageLockLostException : Exception
+public class MessageLockLostException : Exception
 {
     public string LockToken { get; }
 
+    /// <summary>The AMQP error condition real Service Bus reports for this failure.</summary>
+    public virtual string ErrorCondition => "com.microsoft:message-lock-lost";
+
     public MessageLockLostException(string lockToken)
-        : base($"The lock on message with lock token '{lockToken}' has expired.")
+        : this(lockToken, "The lock supplied is invalid. Either the lock expired, or the message has already been removed from the queue.")
+    {
+    }
+
+    protected MessageLockLostException(string lockToken, string message)
+        : base(message)
     {
         LockToken = lockToken;
+    }
+}
+
+/// <summary>
+/// Thrown when a message on a session queue is settled after its session's lock was lost
+/// (expired, or released when the session receiver closed).
+/// </summary>
+public sealed class SessionLockLostException : MessageLockLostException
+{
+    public override string ErrorCondition => "com.microsoft:session-lock-lost";
+
+    public SessionLockLostException(string lockToken)
+        : base(lockToken, "The session lock was lost. Request a new session receiver.")
+    {
     }
 }
 

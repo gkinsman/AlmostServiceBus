@@ -22,6 +22,13 @@ public class SessionState
     public string SessionId { get; }
     public byte[]? UserState { get; set; }
 
+    /// <summary>When <see cref="UserState"/> was last set to a value; null while it has none.</summary>
+    public DateTimeOffset? StateUpdatedAt { get; internal set; }
+
+    // Listing order (see SessionManager.ListSessions). 0 = not listed in that group.
+    internal long StateOrder;
+    internal long ActiveOrder;
+
     public int MessageCount => _messageCount;
 
     /// <summary>Current lock holder, or null if unlocked. Read-only outside SessionManager.</summary>
@@ -55,7 +62,7 @@ public class SessionState
             return false;
 
         _lockedBy = receiverId;
-        Interlocked.Exchange(ref _lockedUntilTicks, DateTimeOffset.UtcNow.Add(duration).UtcTicks);
+        Interlocked.Exchange(ref _lockedUntilTicks, LockDeadline.Next(LockedUntil, duration).UtcTicks);
         return true;
     }
 
@@ -79,7 +86,7 @@ public class SessionState
         if (!IsLocked)
             return null;
 
-        var newExpiry = DateTimeOffset.UtcNow.Add(duration);
+        var newExpiry = LockDeadline.Next(LockedUntil, duration);
         Interlocked.Exchange(ref _lockedUntilTicks, newExpiry.UtcTicks);
         return newExpiry;
     }
@@ -145,6 +152,10 @@ public class SessionManager
     private readonly ConcurrentDictionary<string, SessionState> _sessions = new(StringComparer.OrdinalIgnoreCase);
     private readonly TimeSpan _lockDuration;
     private readonly Lock _acceptLock = new();
+    private long _listOrder;
+
+    /// <summary>Clock for <see cref="SessionState.StateUpdatedAt"/>.</summary>
+    public TimeProvider TimeProvider { get; set; } = TimeProvider.System;
 
     public SessionManager(TimeSpan lockDuration)
     {
@@ -161,8 +172,12 @@ public class SessionManager
             throw new InvalidOperationException("Messages sent to a session-enabled queue must have a SessionId.");
 
         var session = _sessions.GetOrAdd(message.SessionId, id => new SessionState(id));
+        StampActive(session);
         session.Enqueue(message);
     }
+
+    private void StampActive(SessionState session) =>
+        Interlocked.CompareExchange(ref session.ActiveOrder, Interlocked.Increment(ref _listOrder), 0);
 
     /// <summary>
     /// Locks a session for exclusive access by a receiver.
@@ -175,9 +190,10 @@ public class SessionManager
         {
             if (sessionId is not null)
             {
-                if (_sessions.TryGetValue(sessionId, out var specific) && specific.TryLock(receiverId, _lockDuration))
-                    return specific;
-                return null;
+                // Real Service Bus locks a named session even when it has no messages yet (that is how a
+                // client sets state on a new session); only a session another receiver holds is refused.
+                var specific = _sessions.GetOrAdd(sessionId, id => new SessionState(id));
+                return specific.TryLock(receiverId, _lockDuration) ? specific : null;
             }
 
             // Next available: find an unlocked session with messages
@@ -202,6 +218,24 @@ public class SessionManager
                 session.Unlock();
         }
     }
+
+    /// <summary>
+    /// Releases the session lock if <paramref name="receiverId"/> still holds it. A receiver whose
+    /// lock expired must not, on closing, release the lock another receiver has since taken.
+    /// </summary>
+    public void ReleaseSession(string sessionId, string? receiverId)
+    {
+        lock (_acceptLock)
+        {
+            if (_sessions.TryGetValue(sessionId, out var session)
+                && (receiverId is null || string.Equals(session.LockedBy, receiverId, StringComparison.Ordinal)))
+                session.Unlock();
+        }
+    }
+
+    /// <summary>Whether <paramref name="receiverId"/> holds an unexpired lock on the session.</summary>
+    public static bool IsHeldBy(SessionState session, string? receiverId) =>
+        session.IsLocked && string.Equals(session.LockedBy, receiverId, StringComparison.Ordinal);
 
     /// <summary>
     /// Extends the session lock duration.
@@ -230,7 +264,65 @@ public class SessionManager
     public void SetSessionState(string sessionId, byte[]? state)
     {
         var session = _sessions.GetOrAdd(sessionId, id => new SessionState(id));
-        session.UserState = state;
+        lock (session)
+        {
+            session.UserState = state;
+            if (state is null)
+            {
+                session.StateUpdatedAt = null;
+                session.StateOrder = 0;
+            }
+            else
+            {
+                session.StateUpdatedAt = TimeProvider.GetUtcNow();
+                if (session.StateOrder == 0)
+                    session.StateOrder = Interlocked.Increment(ref _listOrder);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The session ids <c>com.microsoft:get-message-sessions</c> returns, in the order real Service Bus does.
+    /// </summary>
+    /// <param name="updatedAfter">
+    /// Null lists every session with session state or messages (<paramref name="liveSessionIds"/>); a time lists only
+    /// the sessions whose state was set after it.
+    /// </param>
+    /// <param name="liveSessionIds">
+    /// Sessions that have any message in the entity: available, locked, deferred or scheduled.
+    /// </param>
+    /// <remarks>
+    /// Recorded against a real namespace: sessions with state come first, in the order their state was first set
+    /// (clearing it drops the session from that group); then sessions that only have messages, in the order they
+    /// gained them. A session that empties and fills again moves to the end. The emulator only notices a session
+    /// emptying when sessions are listed, so one that empties and refills between two listings keeps its place.
+    /// </remarks>
+    public IReadOnlyList<string> ListSessions(DateTimeOffset? updatedAfter, IReadOnlySet<string> liveSessionIds)
+    {
+        var withState = _sessions.Values
+            .Where(s => s.UserState is not null && (updatedAfter is null || s.StateUpdatedAt > updatedAfter))
+            .OrderBy(s => s.StateOrder)
+            .Select(s => s.SessionId)
+            .ToList();
+        if (updatedAfter is not null)
+            return withState;
+
+        foreach (var session in _sessions.Values)
+        {
+            if (!liveSessionIds.Contains(session.SessionId))
+                Interlocked.Exchange(ref session.ActiveOrder, 0);
+        }
+
+        // Scheduled messages reach the session only when they fire.
+        foreach (var id in liveSessionIds)
+            StampActive(_sessions.GetOrAdd(id, i => new SessionState(i)));
+
+        var stateIds = new HashSet<string>(withState, StringComparer.OrdinalIgnoreCase);
+        var withMessages = _sessions.Values
+            .Where(s => liveSessionIds.Contains(s.SessionId) && !stateIds.Contains(s.SessionId))
+            .OrderBy(s => s.ActiveOrder)
+            .Select(s => s.SessionId);
+        return [.. withState, .. withMessages];
     }
 
     /// <summary>
