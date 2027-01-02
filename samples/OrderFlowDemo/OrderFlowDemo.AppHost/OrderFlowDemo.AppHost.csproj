@@ -9,8 +9,8 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Aspire.Hosting.AppHost" Version="17.0.0" />
-    <PackageReference Include="Aspire.Hosting.Dotnet" Version="17.0.0" />
+    <PackageReference Include="Aspire.Hosting.AppHost" Version="17.0.2" />
+    <PackageReference Include="Aspire.Hosting.Dotnet" Version="17.0.2" />
     <!-- The emulator's Aspire integration, referenced from source. NuGet consumers use
          <PackageReference Include="AlmostServiceBus.Aspire.Hosting" /> instead. -->
     <ProjectReference Include="..\..\..\src\AlmostServiceBus.Aspire.Hosting\AlmostServiceBus.Aspire.Hosting.csproj" />
